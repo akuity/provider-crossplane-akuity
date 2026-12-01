@@ -2,15 +2,8 @@
 
 version: 2
 updates:
-  - package-ecosystem: "gomod"
+  - package-ecosystem: "github-actions"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "sunday"
-    commit-message:
-      prefix: "chore(deps):"
-  - package-ecosystem: "docker"
-    directory: "/cluster/images/provider-crossplane-akuity"
     schedule:
       interval: "weekly"
       day: "sunday"
