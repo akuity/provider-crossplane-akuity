@@ -57,6 +57,30 @@ For `small`, `medium`, and `large`, the platform stamps size-profile autoscaler 
 
 For custom fixed resources, set `clusterSpec.data.size: custom` with `customAgentSizeConfig`. `custom` is a provider-side convenience: the provider sends platform size `large` and generated `kustomization` patches for `argocd-application-controller`, `argocd-repo-server`, and repo-server replicas. Do not combine `custom` with `autoscalerConfig`.
 
+## Agent Federation
+
+Set `clusterSpec.data.federation` to let the agent authenticate to the control plane with service account tokens issued by its own cluster instead of a static token:
+
+```yaml
+spec:
+  forProvider:
+    clusterSpec:
+      data:
+        federation:
+          issuer: https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE
+          jwksUrl: https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE/keys
+```
+
+Give either `jwks` (the key set as a JSON string) or `jwksUrl`; with neither, keys are discovered from the issuer. The block itself enables federation: leave `enabled` out or set it to `true`. `false` is rejected, so leave the block out to keep federation off. The organization needs the agent federation feature.
+
+Federation needs agent version `0.5.107` or later.
+
+Federation is one-way. Once it is enabled the settings and the agent namespace cannot be changed, and removing the block from the manifest keeps federation on. To change either, delete the cluster and register it again.
+
+Enabling federation on an existing cluster rotates the agent credentials once. This provider applies the agent manifests during create only, so if `clusterSpec.data.autoUpgradeDisabled` is `true`, re-apply the agent manifests yourself afterwards. Until then the agent has neither the federated configuration nor the rotated credentials.
+
+Self-hosted Akuity Platform: federation needs a platform release that accepts the block in declarative apply. An older platform accepts the request and ignores the block. The provider detects this and reports `Synced=False`. On create it also removes the cluster it added, so that no agent is installed with a static token. After the platform is upgraded, it tries again once the spec changes.
+
 ## Examples
 
 - [Basic cluster](../../examples/argocd/cluster/basic.yaml)
@@ -65,5 +89,6 @@ For custom fixed resources, set `clusterSpec.data.size: custom` with `customAgen
 - [Custom agent size](../../examples/argocd/cluster/custom-agent-size.yaml)
 - [In-cluster agent install](../../examples/argocd/cluster/in-cluster.yaml)
 - [In-cluster agent install RBAC](../../examples/provider/in-cluster-rbac.yaml)
+- [Agent federation](../../examples/argocd/cluster/federation.yaml)
 
 For the full schema, use [doc.crds.dev](https://doc.crds.dev/github.com/akuity/provider-crossplane-akuity).

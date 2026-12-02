@@ -42,6 +42,11 @@ import (
 // server defaults and platform-owned extra map keys from triggering
 // reconciliation.
 //
+// Exact checks run after Normalize and before the struct comparison, and
+// any false result is drift. They are for fields the baseline is too
+// lenient for: it ignores a block whose only content is a false bool,
+// and it reads any two strings that parse as quantities as quantities.
+//
 // Side checks run only if the struct comparison reports equal. Each
 // returns (upToDate, error); ALL must return true for the resource to
 // be considered up-to-date. Used by KargoInstance for Export-subset
@@ -50,11 +55,12 @@ type DriftSpec[T any] struct {
 	Ignore    []cmp.Option
 	Normalize func(desired, observed *T)
 	Presence  *FieldPresence
+	Exact     []func(desired, observed *T) bool
 	Side      []func(ctx context.Context) (bool, error)
 }
 
-// UpToDate applies Normalize, runs cmp.Equal with the merged options,
-// then runs Side. Callers reconcile in this order: Observe fetches
+// UpToDate applies Normalize, runs Exact, runs cmp.Equal with the merged
+// options, then runs Side. Callers reconcile in this order: Observe fetches
 // observed state, then calls UpToDate to decide whether to Update.
 //
 // Both arguments are pointers so Normalize can mutate. Callers that
@@ -62,6 +68,11 @@ type DriftSpec[T any] struct {
 func (d DriftSpec[T]) UpToDate(ctx context.Context, desired, observed *T) (bool, error) {
 	if d.Normalize != nil {
 		d.Normalize(desired, observed)
+	}
+	for _, exact := range d.Exact {
+		if !exact(desired, observed) {
+			return false, nil
+		}
 	}
 	if d.Presence != nil {
 		*desired = ProjectByPresence(desired, *d.Presence)

@@ -1,7 +1,7 @@
 # ====================================================================================
 # Setup Project
 PROJECT_NAME := provider-crossplane-akuity
-PROJECT_REPO := github.com/akuityio/$(PROJECT_NAME)
+PROJECT_REPO := github.com/akuityio/provider-crossplane-akuity
 
 PLATFORMS ?= linux_amd64 linux_arm64
 include build/makelib/common.mk

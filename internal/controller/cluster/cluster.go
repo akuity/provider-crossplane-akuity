@@ -262,6 +262,10 @@ func (e *external) Create(ctx context.Context, mg *v1alpha1.Cluster) (managed.Ex
 		rollback("apply", false)
 		return managed.ExternalCreation{}, e.RecordTerminalWrite(key, reason.ClassifyApplyError(err))
 	}
+	if err := e.checkFederationStored(ctx, mg); err != nil {
+		rollback("check-federation", false)
+		return managed.ExternalCreation{}, e.RecordTerminalWrite(key, err)
+	}
 
 	// ApplyInstance has now stamped the platform row. Every subsequent
 	// failure path must roll the row back so a retried Create starts
@@ -306,6 +310,24 @@ func (e *external) Create(ctx context.Context, mg *v1alpha1.Cluster) (managed.Ex
 	meta.SetExternalName(mg, mg.Spec.ForProvider.Name)
 
 	return managed.ExternalCreation{}, nil
+}
+
+// checkFederationStored fails a write whose federation block the platform
+// did not keep. A platform from before agent federation accepts the block
+// and drops it: the manifests it serves hold a static token, and the block
+// would be applied again on every poll.
+func (e *external) checkFederationStored(ctx context.Context, mg *v1alpha1.Cluster) error {
+	if mg.Spec.ForProvider.ClusterSpec.Data.Federation == nil {
+		return nil
+	}
+	cluster, err := e.Client.GetCluster(ctx, mg.Spec.ForProvider.InstanceID, mg.Spec.ForProvider.Name)
+	if err != nil {
+		return fmt.Errorf("could not check that agent federation was enabled: %w", err)
+	}
+	if !cluster.GetData().GetFederation().GetEnabled() {
+		return reason.AsTerminal(base.ErrFederationNotStored)
+	}
+	return nil
 }
 
 // createRollback returns the rollback Create runs when a step fails. Only
@@ -378,6 +400,9 @@ func (e *external) Update(ctx context.Context, mg *v1alpha1.Cluster) (managed.Ex
 	}
 	if err := e.Client.ApplyInstance(ctx, req); err != nil {
 		return managed.ExternalUpdate{}, e.RecordTerminalWrite(key, reason.ClassifyApplyError(err))
+	}
+	if err := e.checkFederationStored(ctx, mg); err != nil {
+		return managed.ExternalUpdate{}, e.RecordTerminalWrite(key, err)
 	}
 	if err := e.syncMaintenanceMode(ctx, mg); err != nil {
 		return managed.ExternalUpdate{}, e.RecordTerminalWrite(key, reason.ClassifyApplyError(err))
@@ -691,8 +716,44 @@ func driftSpec() base.DriftSpec[v1alpha1.ClusterParameters] {
 			if !sizeUsesUserAutoscaler(desired.ClusterSpec.Data.Size) {
 				desired.ClusterSpec.Data.AutoscalerConfig = observed.ClusterSpec.Data.AutoscalerConfig
 			}
+			absorbClusterFederation(&desired.ClusterSpec.Data, &observed.ClusterSpec.Data)
+		},
+		Exact: []func(desired, observed *v1alpha1.ClusterParameters) bool{
+			func(desired, observed *v1alpha1.ClusterParameters) bool {
+				return federationUpToDate(desired.ClusterSpec.Data.Federation, observed.ClusterSpec.Data.Federation)
+			},
 		},
 	}
+}
+
+// absorbClusterFederation hides a block that needs no Apply from the
+// comparison that follows, which would otherwise report the differences
+// federationUpToDate accepts.
+func absorbClusterFederation(desired, observed *generated.ClusterData) {
+	if federationUpToDate(desired.Federation, observed.Federation) {
+		desired.Federation = observed.Federation
+	}
+}
+
+// federationUpToDate reports whether the desired block needs no Apply. Any
+// other difference is drift, and the platform rejects it because a federation
+// block cannot change once stored.
+func federationUpToDate(desired, observed *generated.ClusterFederation) bool {
+	switch {
+	case desired == nil:
+		// Unset: the platform keeps the stored block when Apply carries none.
+		return true
+	case observed == nil:
+		return false
+	case desired.Enabled != nil && !*desired.Enabled:
+		// A stored block is enabled. Export leaves enabled out, GetCluster sets it.
+		return false
+	}
+	// The platform stores jwks as parsed JSON, so it comes back with
+	// different formatting and key order.
+	return desired.Issuer == observed.Issuer &&
+		desired.JwksUrl == observed.JwksUrl &&
+		base.JSONEquivalent(desired.Jwks, observed.Jwks)
 }
 
 func sizeUsesUserAutoscaler(size generated.ClusterSize) bool {

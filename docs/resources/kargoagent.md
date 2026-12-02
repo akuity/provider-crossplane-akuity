@@ -49,6 +49,39 @@ If the parent `KargoInstance` sets an agent version pin (`pinnedAgentVersion`), 
 
 For custom fixed controller resources on a self-hosted agent, set `kargoAgentSpec.data.size: custom` with `customAgentSizeConfig.kargoController`. `custom` is a provider-side convenience: the provider sends platform size `large` and generated `kustomization` patches for `Deployment/kargo-controller-<agent-name>`. Do not combine `custom` with `autoscalerConfig`, and do not use it with `akuityManaged: true`.
 
+## Agent Federation
+
+Set `kargoAgentSpec.data.federation` to let the agent authenticate to the control plane with service account tokens issued by its own cluster instead of a static token:
+
+```yaml
+spec:
+  forProvider:
+    kargoAgentSpec:
+      data:
+        federation:
+          issuer: https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE
+          jwksUrl: https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE/keys
+          promotionServiceAccounts:
+            - kargo-promoter
+```
+
+Give either `jwks` (the key set as a JSON string) or `jwksUrl`; with neither, keys are discovered from the issuer. `promotionServiceAccounts` lists extra service accounts, besides the default one, that promotion pods may run as. The block itself enables federation: leave `enabled` out or set it to `true`. `false` is rejected, so leave the block out to keep federation off. The organization needs the agent federation feature.
+
+Federation needs agent version `0.5.107` or later, and a Kargo version at or above the minimum for its minor version:
+
+| Kargo | Minimum |
+| --- | --- |
+| 1.9 | `1.9.17-ak.1` |
+| 1.10 | `1.10.17-ak.1` |
+| 1.11 | `1.11.10-ak.1` |
+| 1.12 | `1.12.6-ak.1` |
+
+Federation is one-way. Once it is enabled the settings and the agent namespace cannot be changed, and removing the block from the manifest keeps federation on. To change either, delete the agent and register it again.
+
+Enabling federation on an existing agent rotates the agent credentials once. This provider applies the agent manifests during create only, so if `kargoAgentSpec.data.autoUpgradeDisabled` is `true`, re-apply the agent manifests yourself afterwards. Until then the agent has neither the federated configuration nor the rotated credentials.
+
+Self-hosted Akuity Platform: federation needs a platform release that accepts the block in declarative apply. An older platform accepts the request and ignores the block. The provider detects this and reports `Synced=False`. On create it also removes the agent it added, so that no agent is installed with a static token. After the platform is upgraded, it tries again once the spec changes.
+
 ## Examples
 
 - [Basic agent](../../examples/kargo/kargoagent/basic.yaml)
@@ -57,5 +90,6 @@ For custom fixed controller resources on a self-hosted agent, set `kargoAgentSpe
 - [Custom agent size](../../examples/kargo/kargoagent/custom-agent-size.yaml)
 - [Akuity-managed agent](../../examples/kargo/kargoagent/akuity-managed.yaml)
 - [Self-hosted agent](../../examples/kargo/kargoagent/self-hosted.yaml)
+- [Agent federation](../../examples/kargo/kargoagent/federation.yaml)
 
 For the full schema, use [doc.crds.dev](https://doc.crds.dev/github.com/akuity/provider-crossplane-akuity).
