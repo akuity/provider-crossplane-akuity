@@ -1,0 +1,47 @@
+# Agent federation: the agent authenticates with service account tokens that
+# its own cluster issues, instead of a static token.
+#
+# - The organization needs the agent federation feature. A self-hosted Akuity
+#   Platform needs a release that accepts federation in declarative apply; an
+#   older one ignores the block, and the create then fails.
+# - Federation cannot be changed or turned off once enabled.
+# - Adding the block to an existing cluster rotates the agent credentials. If
+#   autoUpgradeDisabled is true, re-apply the agent manifests afterwards.
+---
+apiVersion: core.akuity.crossplane.io/v1alpha1
+kind: Instance
+metadata:
+  name: my-federated-cluster-instance
+spec:
+  forProvider:
+    name: my-federated-cluster-instance
+    argocd:
+      spec:
+        version: "v3.3.8-ak.87"
+  providerConfigRef:
+    name: akuity
+---
+apiVersion: core.akuity.crossplane.io/v1alpha1
+kind: Cluster
+metadata:
+  name: my-federated-cluster
+spec:
+  forProvider:
+    instanceRef:
+      name: "my-federated-cluster-instance"
+    name: "my-federated-cluster"
+    clusterSpec:
+      data:
+        size: small
+        federation:
+          # The OIDC issuer of the cluster the agent runs in.
+          issuer: "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE"
+          # Or jwks with the key set as a JSON string. With neither, the keys
+          # are discovered from the issuer.
+          jwksUrl: "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE/keys"
+    kubeconfigSecretRef:
+      name: workload-kubeconfig
+      namespace: crossplane-system
+    removeAgentResourcesOnDestroy: true
+  providerConfigRef:
+    name: akuity

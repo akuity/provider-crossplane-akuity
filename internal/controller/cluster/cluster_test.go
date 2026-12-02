@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/meta"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/reconciler/managed"
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	"github.com/pkg/errors"
@@ -34,6 +35,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/kubectl/pkg/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -1225,4 +1227,319 @@ func TestObserve_DatadogEksAddon_DesiredTrueServerFalse(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, resp.ResourceUpToDate,
 		"user-pinned Datadog/EksAddon=true with platform=false must surface as drift")
+}
+
+func TestDriftSpec_Federation(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	params := func(f *generated.ClusterFederation) v1alpha1.ClusterParameters {
+		return v1alpha1.ClusterParameters{ClusterSpec: generated.ClusterSpec{Data: generated.ClusterData{Federation: f}}}
+	}
+	// Export leaves enabled out.
+	exported := &generated.ClusterFederation{Issuer: "https://issuer.example", Jwks: jwks}
+
+	testCases := map[string]struct {
+		desired  *generated.ClusterFederation
+		observed *generated.ClusterFederation
+		upToDate bool
+	}{
+		"unset, enabled on the platform": {
+			observed: exported,
+			upToDate: true,
+		},
+		"unset, read back with enabled": {
+			observed: &generated.ClusterFederation{Enabled: new(true), Issuer: "https://issuer.example", Jwks: jwks},
+			upToDate: true,
+		},
+		"set with enabled, exported without": {
+			desired:  &generated.ClusterFederation{Enabled: new(true), Issuer: "https://issuer.example", Jwks: jwks},
+			observed: exported,
+			upToDate: true,
+		},
+		"jwks formatted differently": {
+			desired: &generated.ClusterFederation{
+				Issuer: "https://issuer.example",
+				Jwks:   `{ "keys": [ {"e":"AQAB","n":"AQAB","kid":"a","kty":"RSA"} ] }`,
+			},
+			observed: exported,
+			upToDate: true,
+		},
+		"set, not enabled on the platform": {
+			desired: &generated.ClusterFederation{Issuer: "https://issuer.example", Jwks: jwks},
+		},
+		"different issuer": {
+			desired:  &generated.ClusterFederation{Issuer: "https://other.example", Jwks: jwks},
+			observed: exported,
+		},
+		"different keys": {
+			desired:  &generated.ClusterFederation{Issuer: "https://issuer.example", Jwks: `{"keys":[]}`},
+			observed: exported,
+		},
+		"enabled false": {
+			desired:  &generated.ClusterFederation{Enabled: new(false), Issuer: "https://issuer.example", Jwks: jwks},
+			observed: exported,
+		},
+		"only enabled false, not enabled on the platform": {
+			desired: &generated.ClusterFederation{Enabled: new(false)},
+		},
+		"only enabled false, enabled on the platform": {
+			desired:  &generated.ClusterFederation{Enabled: new(false)},
+			observed: exported,
+		},
+		"issuers that are equal as quantities": {
+			desired:  &generated.ClusterFederation{Issuer: "01"},
+			observed: &generated.ClusterFederation{Issuer: "1"},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			desired, observed := params(tc.desired), params(tc.observed)
+			ok, err := driftSpec().UpToDate(ctx, &desired, &observed)
+			require.NoError(t, err)
+			assert.Equal(t, tc.upToDate, ok)
+		})
+	}
+}
+
+// TestObserve_FederationOnGetFallback covers Observe when Export is
+// unavailable and drift is computed from GetCluster, whose conversion is
+// written by hand.
+func TestObserve_FederationOnGetFallback(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	federated := func() *argocdv1.Cluster {
+		cluster := proto.Clone(fixtures.ArgocdCluster).(*argocdv1.Cluster)
+		cluster.Data.Federation = &argocdv1.ClusterFederation{Enabled: true, Issuer: "https://issuer.example", Jwks: jwks}
+		return cluster
+	}
+	observe := func(t *testing.T, managedCluster *v1alpha1.Cluster, cluster *argocdv1.Cluster) managed.ExternalObservation {
+		t.Helper()
+		e, mc := newExt(t, nil)
+		managedCluster.ObjectMeta = metav1.ObjectMeta{
+			Annotations: map[string]string{"crossplane.io/external-name": fixtures.ClusterName},
+		}
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(cluster, nil).Times(1)
+		mc.EXPECT().ExportInstanceByID(ctx, fixtures.InstanceID).Return(nil, errors.New("unavailable")).Times(1)
+		resp, err := e.Observe(ctx, managedCluster)
+		require.NoError(t, err)
+		return resp
+	}
+
+	baseline := fixtures.CrossplaneManagedCluster
+	require.True(t, observe(t, &baseline, fixtures.ArgocdCluster).ResourceUpToDate,
+		"the fixture is up to date on the Get fallback without federation")
+
+	same := fixtures.CrossplaneManagedCluster
+	same.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{
+		Enabled: new(true), Issuer: "https://issuer.example", Jwks: jwks,
+	}
+	assert.True(t, observe(t, &same, federated()).ResourceUpToDate, "the same federation block on both sides")
+	require.NotNil(t, same.Status.AtProvider.ClusterSpec.Data.Federation)
+	assert.Equal(t, "https://issuer.example", same.Status.AtProvider.ClusterSpec.Data.Federation.Issuer)
+
+	unset := fixtures.CrossplaneManagedCluster
+	assert.True(t, observe(t, &unset, federated()).ResourceUpToDate, "an unset block does not manage federation")
+
+	other := fixtures.CrossplaneManagedCluster
+	other.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://other.example", Jwks: jwks}
+	assert.False(t, observe(t, &other, federated()).ResourceUpToDate, "a different issuer is drift")
+}
+
+func exportedClusterWithFederation(t *testing.T, federation map[string]any) *structpb.Struct {
+	t.Helper()
+	out := proto.Clone(fixtures.ExportedCluster).(*structpb.Struct)
+	data := out.GetFields()["spec"].GetStructValue().GetFields()["data"].GetStructValue()
+	require.NotNil(t, data)
+	value, err := structpb.NewStruct(federation)
+	require.NoError(t, err)
+	data.Fields["federation"] = structpb.NewStructValue(value)
+	return out
+}
+
+// TestUpdate_FederationInRequest covers the block that Update sends. enabled
+// has to arrive as written: the platform rejects false, and a request that
+// dropped it would turn federation on instead.
+func TestUpdate_FederationInRequest(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	testCases := map[string]struct {
+		federation *generated.ClusterFederation
+		want       map[string]any
+	}{
+		"unset": {},
+		"enabled left out": {
+			federation: &generated.ClusterFederation{Issuer: "https://issuer.example", Jwks: jwks},
+			want:       map[string]any{"issuer": "https://issuer.example", "jwks": jwks},
+		},
+		"enabled true": {
+			federation: &generated.ClusterFederation{Enabled: new(true), Issuer: "https://issuer.example", JwksUrl: "https://issuer.example/keys"},
+			want:       map[string]any{"enabled": true, "issuer": "https://issuer.example", "jwksUrl": "https://issuer.example/keys"},
+		},
+		"enabled false": {
+			federation: &generated.ClusterFederation{Enabled: new(false), Issuer: "https://issuer.example", Jwks: jwks},
+			want:       map[string]any{"enabled": false, "issuer": "https://issuer.example", "jwks": jwks},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			e, mc := newExt(t, nil)
+			managedCluster := fixtures.CrossplaneManagedCluster
+			managedCluster.Spec.ForProvider.ClusterSpec.Data.Federation = tc.federation
+
+			if tc.federation != nil {
+				stored := proto.Clone(fixtures.ArgocdCluster).(*argocdv1.Cluster)
+				stored.Data.Federation = &argocdv1.ClusterFederation{Enabled: true}
+				mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(stored, nil).Times(1)
+			}
+			var req *argocdv1.ApplyInstanceRequest
+			mc.EXPECT().ApplyInstance(ctx, gomock.Any()).DoAndReturn(func(_ context.Context, r *argocdv1.ApplyInstanceRequest) error {
+				req = r
+				return nil
+			}).Times(1)
+
+			_, err := e.Update(ctx, &managedCluster)
+			require.NoError(t, err)
+			require.Len(t, req.GetClusters(), 1)
+			got, found, err := unstructured.NestedMap(req.GetClusters()[0].AsMap(), "spec", "data", "federation")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != nil, found)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestObserve_FederationOnExport covers Observe on the usual path, where the
+// observed spec comes from Export.
+func TestObserve_FederationOnExport(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	// Export leaves enabled out.
+	federated := exportedClusterWithFederation(t, map[string]any{"issuer": "https://issuer.example", "jwks": jwks})
+	observe := func(t *testing.T, managedCluster *v1alpha1.Cluster, exported *structpb.Struct) managed.ExternalObservation {
+		t.Helper()
+		e, mc := newExt(t, nil)
+		managedCluster.ObjectMeta = metav1.ObjectMeta{
+			Annotations: map[string]string{"crossplane.io/external-name": fixtures.ClusterName},
+		}
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(fixtures.ArgocdCluster, nil).Times(1)
+		mc.EXPECT().ExportInstanceByID(ctx, fixtures.InstanceID).
+			Return(&argocdv1.ExportInstanceResponse{Clusters: []*structpb.Struct{exported}}, nil).Times(1)
+		resp, err := e.Observe(ctx, managedCluster)
+		require.NoError(t, err)
+		return resp
+	}
+
+	enable := fixtures.CrossplaneManagedCluster
+	enable.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://issuer.example", Jwks: jwks}
+	assert.False(t, observe(t, &enable, fixtures.ExportedCluster).ResourceUpToDate,
+		"a block added to a cluster that is not federated has to be applied")
+
+	same := fixtures.CrossplaneManagedCluster
+	same.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{
+		Enabled: new(true),
+		Issuer:  "https://issuer.example",
+		Jwks:    `{ "keys": [ {"e":"AQAB","n":"AQAB","kid":"a","kty":"RSA"} ] }`,
+	}
+	assert.True(t, observe(t, &same, federated).ResourceUpToDate, "the stored block matches")
+	require.NotNil(t, same.Status.AtProvider.ClusterSpec.Data.Federation)
+	assert.Equal(t, "https://issuer.example", same.Status.AtProvider.ClusterSpec.Data.Federation.Issuer)
+
+	unset := fixtures.CrossplaneManagedCluster
+	assert.True(t, observe(t, &unset, federated).ResourceUpToDate, "an unset block does not manage federation")
+
+	disabled := fixtures.CrossplaneManagedCluster
+	disabled.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{
+		Enabled: new(false), Issuer: "https://issuer.example", Jwks: jwks,
+	}
+	assert.False(t, observe(t, &disabled, federated).ResourceUpToDate, "enabled false is sent on, for the platform to reject")
+}
+
+// TestUpdate_FederationRejectionIsRetried covers a rejection that can pass
+// later with the same request, such as signing keys that cannot be fetched.
+func TestUpdate_FederationRejectionIsRetried(t *testing.T) {
+	e, mc := newExt(t, nil)
+	e.TerminalWrites = base.NewTerminalWriteGuard()
+	managedCluster := fixtures.CrossplaneManagedCluster
+	managedCluster.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://issuer.example"}
+	mc.EXPECT().ApplyInstance(ctx, gomock.Any()).
+		Return(grpcstatus.Error(codes.InvalidArgument, "invalid agent federation settings: invalid oidc issuer: jwks unreachable")).Times(1)
+	_, err := e.Update(ctx, &managedCluster)
+	require.Error(t, err)
+	assert.False(t, reason.IsTerminal(err))
+	assert.False(t, e.HasTerminalWriteResource(&managedCluster, v1alpha1.ClusterGroupVersionKind), "the failure is not cached")
+}
+
+// TestCreate_FederationNotStored covers a platform from before agent
+// federation: it accepts the block and drops it. Create must stop before it
+// installs manifests, which would hold a static token.
+func TestCreate_FederationNotStored(t *testing.T) {
+	e, mc := newExt(t, nil)
+	managedCluster := fixtures.CrossplaneManagedCluster
+	managedCluster.Spec.ForProvider.EnableInClusterKubeConfig = true
+	managedCluster.Spec.ForProvider.KubeConfigSecretRef = xpv2.SecretReference{}
+	managedCluster.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://issuer.example"}
+
+	gomock.InOrder(
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).
+			Return(nil, reason.AsNotFound(errors.New("not found"))),
+		mc.EXPECT().ApplyInstance(ctx, gomock.Any()).Return(nil),
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(fixtures.ArgocdCluster, nil),
+		mc.EXPECT().DeleteCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(nil),
+	)
+
+	_, err := e.Create(ctx, &managedCluster)
+	require.ErrorIs(t, err, base.ErrFederationNotStored)
+	assert.True(t, reason.IsTerminal(err))
+	assert.Empty(t, meta.GetExternalName(&managedCluster))
+}
+
+func TestCreate_FederationStored(t *testing.T) {
+	e, mc := newExt(t, nil)
+	managedCluster := fixtures.CrossplaneManagedCluster
+	managedCluster.Spec.ForProvider.EnableInClusterKubeConfig = false
+	managedCluster.Spec.ForProvider.KubeConfigSecretRef = xpv2.SecretReference{}
+	managedCluster.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://issuer.example"}
+
+	stored := proto.Clone(fixtures.ArgocdCluster).(*argocdv1.Cluster)
+	stored.Data.Federation = &argocdv1.ClusterFederation{Enabled: true, Issuer: "https://issuer.example"}
+	gomock.InOrder(
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).
+			Return(nil, reason.AsNotFound(errors.New("not found"))),
+		mc.EXPECT().ApplyInstance(ctx, gomock.Any()).Return(nil),
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(stored, nil),
+	)
+
+	_, err := e.Create(ctx, &managedCluster)
+	require.NoError(t, err)
+	assert.Equal(t, fixtures.ClusterName, meta.GetExternalName(&managedCluster))
+}
+
+// TestUpdate_FederationEditIsTerminal covers an edit to a stored federation
+// block. The platform never accepts it, so the same Apply must not be sent on
+// every retry.
+func TestUpdate_FederationEditIsTerminal(t *testing.T) {
+	e, mc := newExt(t, nil)
+	e.TerminalWrites = base.NewTerminalWriteGuard()
+	managedCluster := fixtures.CrossplaneManagedCluster
+	managedCluster.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://other.example"}
+	mc.EXPECT().ApplyInstance(ctx, gomock.Any()).
+		Return(grpcstatus.Error(codes.FailedPrecondition, "agent federation cannot be changed or disabled once enabled; delete the cluster and register it again")).Times(1)
+	_, err := e.Update(ctx, &managedCluster)
+	require.Error(t, err)
+	assert.True(t, reason.IsTerminal(err))
+	assert.True(t, e.HasTerminalWriteResource(&managedCluster, v1alpha1.ClusterGroupVersionKind), "the failure is cached")
+}
+
+// TestUpdate_FederationNotStored covers a platform from before agent
+// federation, which accepts the block and drops it. Update must report it
+// instead of applying the block again on every poll.
+func TestUpdate_FederationNotStored(t *testing.T) {
+	e, mc := newExt(t, nil)
+	e.TerminalWrites = base.NewTerminalWriteGuard()
+	managedCluster := fixtures.CrossplaneManagedCluster
+	managedCluster.Spec.ForProvider.ClusterSpec.Data.Federation = &generated.ClusterFederation{Issuer: "https://issuer.example"}
+	gomock.InOrder(
+		mc.EXPECT().ApplyInstance(ctx, gomock.Any()).Return(nil),
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(fixtures.ArgocdCluster, nil),
+	)
+	_, err := e.Update(ctx, &managedCluster)
+	require.ErrorIs(t, err, base.ErrFederationNotStored)
+	assert.True(t, reason.IsTerminal(err))
+	assert.True(t, e.HasTerminalWriteResource(&managedCluster, v1alpha1.ClusterGroupVersionKind), "the failure is cached")
 }
