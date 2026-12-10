@@ -7,6 +7,11 @@ on:
   pull_request: {}
   workflow_dispatch: {}
 
+permissions:
+  # skip-duplicate-actions reads earlier runs of this workflow.
+  actions: read
+  contents: read
+
 env:
   # Keep GOLANGCILINT_VERSION in sync with the Makefile pin (see
   # GOLANGCILINT_VERSION there). Setting it here too makes the CI
