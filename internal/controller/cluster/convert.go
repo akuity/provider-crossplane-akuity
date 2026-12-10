@@ -126,6 +126,7 @@ func APIToSpec(instanceID string, managedCluster v1alpha1.ClusterParameters, clu
 				MaintenanceMode:       cluster.GetData().MaintenanceMode, //nolint:all
 				MaintenanceModeExpiry: timestampPtrToStringPtr(cluster.GetData().GetMaintenanceModeExpiry()),
 				PodInheritMetadata:    cluster.GetData().PodInheritMetadata, //nolint:all
+				Federation:            apiToFederation(cluster.GetData().GetFederation()),
 			},
 		},
 		EnableInClusterKubeConfig: managedCluster.EnableInClusterKubeConfig,
@@ -411,6 +412,18 @@ func timestampPtrToStringPtr(t *timestamppb.Timestamp) *string {
 	}
 	s := tt.UTC().Format(time.RFC3339)
 	return &s
+}
+
+func apiToFederation(in *argocdv1.ClusterFederation) *generated.ClusterFederation {
+	if !in.GetEnabled() {
+		return nil
+	}
+	return &generated.ClusterFederation{
+		Enabled: new(true),
+		Issuer:  in.GetIssuer(),
+		Jwks:    in.GetJwks(),
+		JwksUrl: in.GetJwksUrl(),
+	}
 }
 
 func apiToCompatibility(in *argocdv1.ClusterCompatibility) *generated.ClusterCompatibility {

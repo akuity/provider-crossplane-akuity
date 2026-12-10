@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -438,14 +439,27 @@ func TestDelete_GenericErrPropagates(t *testing.T) {
 	assert.False(t, reason.IsRetryable(err), "generic error must not be wrapped as retryable")
 }
 
+// expectAgentReads mocks the reads Update makes: one before Apply when the
+// spec leaves the namespace empty, and one after it when the spec has a
+// federation block.
+func expectAgentReads(mc *mockclient.MockClient, namespace string, times int) {
+	mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").Return(&kargov1.KargoAgent{
+		Name: "agt",
+		Data: &kargov1.KargoAgentData{
+			Namespace:  namespace,
+			Federation: &kargov1.KargoAgentFederation{Enabled: true},
+		},
+	}, nil).Times(times)
+}
+
 // TestUpdate_Happy exercises the Update path end-to-end: resolve
 // instance ID, translate spec, call ApplyKargoInstance with only the
-// Agents slice populated. No Get-before-Update: ApplyKargoInstance
-// keys by Name inside the wire struct, eliminating the round-trip.
+// Agents slice populated.
 func TestUpdate_Happy(t *testing.T) {
 	e, mc := newExt(t)
 	a := newAgent()
 	meta.SetExternalName(a, "agt")
+	expectAgentReads(mc, "akuity", 1)
 
 	var capturedReq *kargov1.ApplyKargoInstanceRequest
 	mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *kargov1.ApplyKargoInstanceRequest) error {
@@ -466,6 +480,7 @@ func TestUpdate_ApplyErr(t *testing.T) {
 	e, mc := newExt(t)
 	a := newAgent()
 	meta.SetExternalName(a, "agt")
+	expectAgentReads(mc, "akuity", 1)
 	mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).
 		Return(errors.New("boom")).Times(1)
 	_, err := e.Update(context.Background(), a)
@@ -477,6 +492,7 @@ func TestUpdate_InvalidArgument_Terminal(t *testing.T) {
 	e, mc := newExt(t)
 	a := newAgent()
 	meta.SetExternalName(a, "agt")
+	expectAgentReads(mc, "akuity", 1)
 	mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).
 		Return(status.Error(codes.InvalidArgument, "invalid kargo agent config")).Times(1)
 	_, err := e.Update(context.Background(), a)
@@ -489,6 +505,7 @@ func TestUpdate_PermissionDenied_Terminal(t *testing.T) {
 	e, mc := newExt(t)
 	a := newAgent()
 	meta.SetExternalName(a, "agt")
+	expectAgentReads(mc, "akuity", 1)
 	mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).
 		Return(status.Error(codes.PermissionDenied, "Access to instance shared-inst is denied")).Times(1)
 	_, err := e.Update(context.Background(), a)
@@ -916,4 +933,364 @@ func TestObserve_DeletingSkipsRemoteArgocdRef(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, obs.ResourceExists)
 	assert.Empty(t, a.Spec.ForProvider.KargoAgentSpec.Data.RemoteArgocd)
+}
+
+func TestDriftSpec_Federation(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	params := func(f *crossplanetypes.KargoAgentFederation) v1alpha1.KargoAgentParameters {
+		return v1alpha1.KargoAgentParameters{
+			KargoAgentSpec: crossplanetypes.KargoAgentSpec{Data: crossplanetypes.KargoAgentData{Federation: f}},
+		}
+	}
+	// Export leaves enabled out.
+	exported := &crossplanetypes.KargoAgentFederation{
+		Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"a", "b"},
+	}
+
+	testCases := map[string]struct {
+		desired  *crossplanetypes.KargoAgentFederation
+		observed *crossplanetypes.KargoAgentFederation
+		upToDate bool
+	}{
+		"unset, enabled on the platform": {
+			observed: exported,
+			upToDate: true,
+		},
+		"set with enabled, exported without": {
+			desired: &crossplanetypes.KargoAgentFederation{
+				Enabled: new(true), Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"a", "b"},
+			},
+			observed: exported,
+			upToDate: true,
+		},
+		"jwks formatted differently, accounts in another order": {
+			desired: &crossplanetypes.KargoAgentFederation{
+				Issuer:                   "https://issuer.example",
+				Jwks:                     `{ "keys": [ {"e":"AQAB","n":"AQAB","kid":"a","kty":"RSA"} ] }`,
+				PromotionServiceAccounts: []string{"b", "a"},
+			},
+			observed: exported,
+			upToDate: true,
+		},
+		"set, not enabled on the platform": {
+			desired: &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example", Jwks: jwks},
+		},
+		"different accounts": {
+			desired: &crossplanetypes.KargoAgentFederation{
+				Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"a"},
+			},
+			observed: exported,
+		},
+		"enabled false": {
+			desired: &crossplanetypes.KargoAgentFederation{
+				Enabled: new(false), Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"a", "b"},
+			},
+			observed: exported,
+		},
+		"only enabled false, not enabled on the platform": {
+			desired: &crossplanetypes.KargoAgentFederation{Enabled: new(false)},
+		},
+		"only enabled false, enabled on the platform": {
+			desired:  &crossplanetypes.KargoAgentFederation{Enabled: new(false)},
+			observed: exported,
+		},
+		"accounts that are equal as quantities": {
+			desired: &crossplanetypes.KargoAgentFederation{
+				Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"01", "b"},
+			},
+			observed: &crossplanetypes.KargoAgentFederation{
+				Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"1", "b"},
+			},
+		},
+		"empty account list, none stored": {
+			desired:  &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{}},
+			observed: &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example", Jwks: jwks},
+			upToDate: true,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			desired, observed := params(tc.desired), params(tc.observed)
+			ok, err := driftSpec().UpToDate(context.Background(), &desired, &observed)
+			require.NoError(t, err)
+			assert.Equal(t, tc.upToDate, ok)
+		})
+	}
+}
+
+// TestUpdate_FederationInRequest covers the block that Update sends. enabled
+// has to arrive as written: the platform rejects false, and a request that
+// dropped it would turn federation on instead.
+func TestUpdate_FederationInRequest(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	testCases := map[string]struct {
+		federation *crossplanetypes.KargoAgentFederation
+		want       map[string]any
+	}{
+		"unset": {},
+		"enabled left out": {
+			federation: &crossplanetypes.KargoAgentFederation{
+				Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"ns:a"},
+			},
+			want: map[string]any{
+				"issuer": "https://issuer.example", "jwks": jwks, "promotionServiceAccounts": []any{"ns:a"},
+			},
+		},
+		"enabled true": {
+			federation: &crossplanetypes.KargoAgentFederation{
+				Enabled: new(true), Issuer: "https://issuer.example", JwksUrl: "https://issuer.example/keys",
+			},
+			want: map[string]any{"enabled": true, "issuer": "https://issuer.example", "jwksUrl": "https://issuer.example/keys"},
+		},
+		"enabled false": {
+			federation: &crossplanetypes.KargoAgentFederation{Enabled: new(false), Issuer: "https://issuer.example", Jwks: jwks},
+			want:       map[string]any{"enabled": false, "issuer": "https://issuer.example", "jwks": jwks},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			e, mc := newExt(t)
+			a := newAgent()
+			a.Spec.ForProvider.KargoAgentSpec.Data.Federation = tc.federation
+			meta.SetExternalName(a, "agt")
+			reads := 1
+			if tc.federation != nil {
+				reads = 2
+			}
+			expectAgentReads(mc, "akuity", reads)
+
+			var req *kargov1.ApplyKargoInstanceRequest
+			mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, r *kargov1.ApplyKargoInstanceRequest) error {
+				req = r
+				return nil
+			}).Times(1)
+
+			_, err := e.Update(context.Background(), a)
+			require.NoError(t, err)
+			require.Len(t, req.GetAgents(), 1)
+			got, found, err := unstructured.NestedMap(req.GetAgents()[0].AsMap(), "spec", "data", "federation")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != nil, found)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestObserve_Federation covers Observe with the observed spec taken from
+// Export, and from Get when Export is unavailable.
+func TestObserve_Federation(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"a","n":"AQAB","e":"AQAB"}]}`
+	stored := &kargov1.KargoAgentFederation{
+		Enabled: true, Issuer: "https://issuer.example", Jwks: jwks, PromotionServiceAccounts: []string{"ns:a", "ns:b"},
+	}
+	// Export leaves enabled out.
+	exported := map[string]any{
+		"issuer": "https://issuer.example", "jwks": jwks, "promotionServiceAccounts": []any{"ns:a", "ns:b"},
+	}
+	block := func(enabled *bool) *crossplanetypes.KargoAgentFederation {
+		return &crossplanetypes.KargoAgentFederation{
+			Enabled:                  enabled,
+			Issuer:                   "https://issuer.example",
+			Jwks:                     `{ "keys": [ {"e":"AQAB","n":"AQAB","kid":"a","kty":"RSA"} ] }`,
+			PromotionServiceAccounts: []string{"ns:b", "ns:a"},
+		}
+	}
+
+	testCases := map[string]struct {
+		desired   *crossplanetypes.KargoAgentFederation
+		federated bool
+		upToDate  bool
+	}{
+		"a block added to an agent that is not federated": {desired: block(nil)},
+		"the stored block matches":                        {desired: block(new(true)), federated: true, upToDate: true},
+		"unset, federated on the platform":                {federated: true, upToDate: true},
+		"enabled false":                                   {desired: block(new(false)), federated: true},
+	}
+	for name, tc := range testCases {
+		for _, source := range []string{"export", "get"} {
+			t.Run(name+" from "+source, func(t *testing.T) {
+				e, mc := newExt(t)
+				a := newAgent()
+				a.Spec.ForProvider.KargoAgentSpec.Data = crossplanetypes.KargoAgentData{Federation: tc.desired}
+				meta.SetExternalName(a, "agt")
+
+				agent := &kargov1.KargoAgent{
+					Id:                   "ag-1",
+					Name:                 "agt",
+					Data:                 &kargov1.KargoAgentData{},
+					ReconciliationStatus: &reconv1.Status{Code: reconv1.StatusCode_STATUS_CODE_SUCCESSFUL},
+					HealthStatus:         &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+				}
+				data := map[string]any{}
+				if tc.federated {
+					agent.Data.Federation = stored
+					data["federation"] = exported
+				}
+				mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").Return(agent, nil).Times(1)
+				export := mc.EXPECT().ExportKargoInstance(gomock.Any(), "ki-1", "").Times(1)
+				if source == "export" {
+					export.Return(&kargov1.ExportKargoInstanceResponse{
+						Agents: []*structpb.Struct{mustKargoAgentStruct(t, data)},
+					}, nil)
+				} else {
+					export.Return(nil, errors.New("export down"))
+				}
+
+				obs, err := e.Observe(context.Background(), a)
+				require.NoError(t, err)
+				assert.Equal(t, tc.upToDate, obs.ResourceUpToDate)
+				if tc.federated {
+					require.NotNil(t, a.Status.AtProvider.KargoAgentSpec.Data.Federation)
+					assert.Equal(t, "https://issuer.example", a.Status.AtProvider.KargoAgentSpec.Data.Federation.Issuer)
+				}
+			})
+		}
+	}
+}
+
+// TestUpdate_KeepsStoredNamespace covers an agent whose spec leaves the
+// namespace empty. The platform reads an empty namespace as the default one,
+// and once the same write enables federation the agent cannot be moved back.
+func TestUpdate_KeepsStoredNamespace(t *testing.T) {
+	update := func(t *testing.T, a *v1alpha1.KargoAgent, mc *mockclient.MockClient, e *external) string {
+		t.Helper()
+		a.Spec.ForProvider.KargoAgentSpec.Data.Federation = &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example"}
+		meta.SetExternalName(a, "agt")
+		var req *kargov1.ApplyKargoInstanceRequest
+		mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, r *kargov1.ApplyKargoInstanceRequest) error {
+			req = r
+			return nil
+		}).Times(1)
+		_, err := e.Update(context.Background(), a)
+		require.NoError(t, err)
+		require.Len(t, req.GetAgents(), 1)
+		namespace, _, err := unstructured.NestedString(req.GetAgents()[0].AsMap(), "metadata", "namespace")
+		require.NoError(t, err)
+		return namespace
+	}
+
+	t.Run("empty in the spec", func(t *testing.T) {
+		e, mc := newExt(t)
+		a := newAgent()
+		expectAgentReads(mc, "team-kargo", 2)
+		assert.Equal(t, "team-kargo", update(t, a, mc, e))
+		assert.Empty(t, a.Spec.ForProvider.Namespace, "the spec is left as written")
+	})
+
+	t.Run("set in the spec", func(t *testing.T) {
+		e, mc := newExt(t)
+		a := newAgent()
+		a.Spec.ForProvider.Namespace = "other"
+		expectAgentReads(mc, "other", 1)
+		assert.Equal(t, "other", update(t, a, mc, e))
+	})
+
+	t.Run("the stored namespace cannot be read", func(t *testing.T) {
+		e, mc := newExt(t)
+		a := newAgent()
+		meta.SetExternalName(a, "agt")
+		mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").Return(nil, errors.New("unavailable")).Times(1)
+		_, err := e.Update(context.Background(), a)
+		require.Error(t, err, "nothing is applied")
+	})
+}
+
+// TestUpdate_FederationRejectionIsRetried covers a rejection that can pass
+// later with the same request, such as signing keys that cannot be fetched.
+func TestUpdate_FederationRejectionIsRetried(t *testing.T) {
+	e, mc := newExt(t)
+	e.TerminalWrites = base.NewTerminalWriteGuard()
+	a := newAgent()
+	a.Spec.ForProvider.Namespace = "akuity"
+	a.Spec.ForProvider.KargoAgentSpec.Data.Federation = &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example"}
+	meta.SetExternalName(a, "agt")
+	mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).
+		Return(status.Error(codes.InvalidArgument, "invalid agent federation settings: invalid oidc issuer: jwks unreachable")).Times(1)
+	_, err := e.Update(context.Background(), a)
+	require.Error(t, err)
+	assert.False(t, reason.IsTerminal(err))
+	assert.False(t, e.HasTerminalWriteResource(a, v1alpha1.KargoAgentGroupVersionKind), "the failure is not cached")
+}
+
+// TestCreate_FederationNotStored covers a platform from before agent
+// federation: it accepts the block and drops it. Create must stop before it
+// installs manifests, which would hold a static token.
+func TestCreate_FederationNotStored(t *testing.T) {
+	e, mc := newExt(t)
+	a := newAgent()
+	a.Spec.ForProvider.EnableInClusterKubeConfig = true
+	a.Spec.ForProvider.KargoAgentSpec.Data.Federation = &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example"}
+
+	gomock.InOrder(
+		mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").
+			Return(nil, reason.AsNotFound(errors.New("not found"))),
+		mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).Return(nil),
+		mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").
+			Return(&kargov1.KargoAgent{Name: "agt", Data: &kargov1.KargoAgentData{}}, nil),
+		mc.EXPECT().DeleteKargoInstanceAgent(gomock.Any(), "ki-1", "agt").Return(nil),
+	)
+
+	_, err := e.Create(context.Background(), a)
+	require.ErrorIs(t, err, base.ErrFederationNotStored)
+	assert.True(t, reason.IsTerminal(err))
+	assert.Empty(t, meta.GetExternalName(a))
+}
+
+func TestCreate_FederationStored(t *testing.T) {
+	e, mc := newExt(t)
+	a := newAgent()
+	a.Spec.ForProvider.KargoAgentSpec.Data.Federation = &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example"}
+
+	gomock.InOrder(
+		mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").
+			Return(nil, reason.AsNotFound(errors.New("not found"))),
+		mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).Return(nil),
+		mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").Return(&kargov1.KargoAgent{
+			Name: "agt",
+			Data: &kargov1.KargoAgentData{Federation: &kargov1.KargoAgentFederation{Enabled: true, Issuer: "https://issuer.example"}},
+		}, nil),
+	)
+
+	_, err := e.Create(context.Background(), a)
+	require.NoError(t, err)
+	assert.Equal(t, "agt", meta.GetExternalName(a))
+}
+
+// TestUpdate_FederationEditIsTerminal covers an edit to a stored federation
+// block. The platform never accepts it, so the same Apply must not be sent on
+// every retry.
+func TestUpdate_FederationEditIsTerminal(t *testing.T) {
+	e, mc := newExt(t)
+	e.TerminalWrites = base.NewTerminalWriteGuard()
+	a := newAgent()
+	a.Spec.ForProvider.Namespace = "akuity"
+	a.Spec.ForProvider.KargoAgentSpec.Data.Federation = &crossplanetypes.KargoAgentFederation{Issuer: "https://other.example"}
+	meta.SetExternalName(a, "agt")
+	mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).
+		Return(status.Error(codes.FailedPrecondition, "agent federation cannot be changed or disabled once enabled; delete the cluster and register it again")).Times(1)
+	_, err := e.Update(context.Background(), a)
+	require.Error(t, err)
+	assert.True(t, reason.IsTerminal(err))
+	assert.True(t, e.HasTerminalWriteResource(a, v1alpha1.KargoAgentGroupVersionKind), "the failure is cached")
+}
+
+// TestUpdate_FederationNotStored covers a platform from before agent
+// federation, which accepts the block and drops it. Update must report it
+// instead of applying the block again on every poll.
+func TestUpdate_FederationNotStored(t *testing.T) {
+	e, mc := newExt(t)
+	e.TerminalWrites = base.NewTerminalWriteGuard()
+	a := newAgent()
+	a.Spec.ForProvider.Namespace = "akuity"
+	a.Spec.ForProvider.KargoAgentSpec.Data.Federation = &crossplanetypes.KargoAgentFederation{Issuer: "https://issuer.example"}
+	meta.SetExternalName(a, "agt")
+	gomock.InOrder(
+		mc.EXPECT().ApplyKargoInstance(gomock.Any(), gomock.Any()).Return(nil),
+		mc.EXPECT().GetKargoInstanceAgent(gomock.Any(), "ki-1", "agt").
+			Return(&kargov1.KargoAgent{Name: "agt", Data: &kargov1.KargoAgentData{Namespace: "akuity"}}, nil),
+	)
+	_, err := e.Update(context.Background(), a)
+	require.ErrorIs(t, err, base.ErrFederationNotStored)
+	assert.True(t, reason.IsTerminal(err))
+	assert.True(t, e.HasTerminalWriteResource(a, v1alpha1.KargoAgentGroupVersionKind), "the failure is cached")
 }

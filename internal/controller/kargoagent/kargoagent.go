@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/controller"
@@ -47,6 +48,7 @@ import (
 	"github.com/akuityio/provider-crossplane-akuity/internal/event"
 	"github.com/akuityio/provider-crossplane-akuity/internal/reason"
 	akuitytypes "github.com/akuityio/provider-crossplane-akuity/internal/types/generated/akuity/v1alpha1"
+	generated "github.com/akuityio/provider-crossplane-akuity/internal/types/generated/crossplane/v1alpha1"
 	"github.com/akuityio/provider-crossplane-akuity/internal/types/observation"
 )
 
@@ -95,6 +97,11 @@ import (
 func driftSpec() base.DriftSpec[v1alpha1.KargoAgentParameters] {
 	return base.DriftSpec[v1alpha1.KargoAgentParameters]{
 		Normalize: normalizeKargoAgentParameters,
+		Exact: []func(desired, observed *v1alpha1.KargoAgentParameters) bool{
+			func(desired, observed *v1alpha1.KargoAgentParameters) bool {
+				return federationUpToDate(desired.KargoAgentSpec.Data.Federation, observed.KargoAgentSpec.Data.Federation)
+			},
+		},
 	}
 }
 
@@ -123,6 +130,46 @@ func normalizeKargoAgentParameters(desired, observed *v1alpha1.KargoAgentParamet
 		&desired.KargoAgentSpec.Data.AutoscalerConfig,
 		&observed.KargoAgentSpec.Data.AutoscalerConfig,
 	)
+	absorbKargoAgentFederation(&desired.KargoAgentSpec.Data, &observed.KargoAgentSpec.Data)
+}
+
+// absorbKargoAgentFederation hides a block that needs no Apply from the
+// comparison that follows, which would otherwise report the differences
+// federationUpToDate accepts.
+func absorbKargoAgentFederation(desired, observed *generated.KargoAgentData) {
+	if federationUpToDate(desired.Federation, observed.Federation) {
+		desired.Federation = observed.Federation
+	}
+}
+
+// federationUpToDate reports whether the desired block needs no Apply. Any
+// other difference is drift, and the platform rejects it because a federation
+// block cannot change once stored.
+func federationUpToDate(desired, observed *generated.KargoAgentFederation) bool {
+	switch {
+	case desired == nil:
+		// Unset: the platform keeps the stored block when Apply carries none.
+		return true
+	case observed == nil:
+		return false
+	case desired.Enabled != nil && !*desired.Enabled:
+		// A stored block is enabled. Export leaves enabled out, Get sets it.
+		return false
+	}
+	// The platform stores jwks as parsed JSON, so it comes back with
+	// different formatting and key order. It compares the promotion
+	// accounts as a set.
+	return desired.Issuer == observed.Issuer &&
+		desired.JwksUrl == observed.JwksUrl &&
+		base.JSONEquivalent(desired.Jwks, observed.Jwks) &&
+		sameStringSet(desired.PromotionServiceAccounts, observed.PromotionServiceAccounts)
+}
+
+func sameStringSet(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 func absorbKargoAgentScalarDefaults(desired, observed *v1alpha1.KargoAgentParameters) {
@@ -410,12 +457,15 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.KargoAgent) (manage
 // KargoInstance MR owning those. Same pattern Cluster uses against
 // ApplyInstance (cluster/convert.go BuildApplyInstanceRequest).
 func (e *external) apply(ctx context.Context, mg *v1alpha1.KargoAgent) error {
-	req, key, err := e.buildApplyRequest(ctx, mg)
+	req, key, err := e.buildApplyRequest(ctx, mg, true)
 	if err != nil {
 		return err
 	}
 	if err := e.Client.ApplyKargoInstance(ctx, req); err != nil {
 		return e.RecordTerminalWrite(key, reason.ClassifyApplyError(err))
+	}
+	if err := e.checkFederationStored(ctx, mg); err != nil {
+		return e.RecordTerminalWrite(key, err)
 	}
 	e.ClearTerminalWrite(key)
 	return nil
@@ -423,8 +473,8 @@ func (e *external) apply(ctx context.Context, mg *v1alpha1.KargoAgent) error {
 
 // buildApplyRequest resolves the parent Kargo instance, the remote Argo CD
 // and the workspace, then builds the ApplyKargoInstance request together with
-// its terminal-write key.
-func (e *external) buildApplyRequest(ctx context.Context, mg *v1alpha1.KargoAgent) (*kargov1.ApplyKargoInstanceRequest, base.TerminalWriteKey, error) {
+// its terminal-write key. exists says the agent is already on the platform.
+func (e *external) buildApplyRequest(ctx context.Context, mg *v1alpha1.KargoAgent, exists bool) (*kargov1.ApplyKargoInstanceRequest, base.TerminalWriteKey, error) {
 	instanceID, err := e.resolveKargoInstanceID(ctx, mg)
 	if err != nil {
 		return nil, base.TerminalWriteKey{}, err
@@ -447,7 +497,18 @@ func (e *external) buildApplyRequest(ctx context.Context, mg *v1alpha1.KargoAgen
 	if err != nil {
 		return nil, base.TerminalWriteKey{}, err
 	}
-	req, err := BuildApplyKargoInstanceRequest(instanceID, mg.Spec.ForProvider)
+	params := mg.Spec.ForProvider
+	if exists && params.Namespace == "" {
+		// The platform reads an empty namespace as the default one and moves
+		// the agent there. A write that also enables federation makes that
+		// permanent, so send the namespace the agent has.
+		agent, err := e.Client.GetKargoInstanceAgent(ctx, instanceID, meta.GetExternalName(mg))
+		if err != nil {
+			return nil, base.TerminalWriteKey{}, err
+		}
+		params.Namespace = agent.GetData().GetNamespace()
+	}
+	req, err := BuildApplyKargoInstanceRequest(instanceID, params)
 	if err != nil {
 		return nil, base.TerminalWriteKey{}, e.RecordTerminalWrite(key, reason.ClassifyApplyError(err))
 	}
@@ -456,7 +517,7 @@ func (e *external) buildApplyRequest(ctx context.Context, mg *v1alpha1.KargoAgen
 
 func (e *external) Create(ctx context.Context, mg *v1alpha1.KargoAgent) (managed.ExternalCreation, error) {
 	defer base.PropagateObservedGeneration(mg)
-	req, key, err := e.buildApplyRequest(ctx, mg)
+	req, key, err := e.buildApplyRequest(ctx, mg, false)
 	if err != nil {
 		return managed.ExternalCreation{}, err
 	}
@@ -473,6 +534,10 @@ func (e *external) Create(ctx context.Context, mg *v1alpha1.KargoAgent) (managed
 		// clean; nothing is installed yet, hence no kubeconfig target.
 		rollback(kube.TargetKubeConfig{}, "apply")
 		return managed.ExternalCreation{}, e.RecordTerminalWrite(key, reason.ClassifyApplyError(err))
+	}
+	if err := e.checkFederationStored(ctx, mg); err != nil {
+		rollback(kube.TargetKubeConfig{}, "check-federation")
+		return managed.ExternalCreation{}, e.RecordTerminalWrite(key, err)
 	}
 	e.ClearTerminalWrite(key)
 
@@ -506,6 +571,24 @@ func (e *external) Create(ctx context.Context, mg *v1alpha1.KargoAgent) (managed
 
 	meta.SetExternalName(mg, mg.Spec.ForProvider.Name)
 	return managed.ExternalCreation{}, nil
+}
+
+// checkFederationStored fails a write whose federation block the platform
+// did not keep. A platform from before agent federation accepts the block
+// and drops it: the manifests it serves hold a static token, and the block
+// would be applied again on every poll.
+func (e *external) checkFederationStored(ctx context.Context, mg *v1alpha1.KargoAgent) error {
+	if mg.Spec.ForProvider.KargoAgentSpec.Data.Federation == nil {
+		return nil
+	}
+	agent, err := e.Client.GetKargoInstanceAgent(ctx, mg.Spec.ForProvider.KargoInstanceID, mg.Spec.ForProvider.Name)
+	if err != nil {
+		return fmt.Errorf("could not check that agent federation was enabled: %w", err)
+	}
+	if !agent.GetData().GetFederation().GetEnabled() {
+		return reason.AsTerminal(base.ErrFederationNotStored)
+	}
+	return nil
 }
 
 // createRollback returns the rollback Create runs when a step fails. Only

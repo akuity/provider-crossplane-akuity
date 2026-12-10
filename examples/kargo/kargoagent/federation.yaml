@@ -1,0 +1,53 @@
+# Agent federation: the agent authenticates with service account tokens that
+# its own cluster issues, instead of a static token.
+#
+# - The organization needs the agent federation feature. A self-hosted Akuity
+#   Platform needs a release that accepts federation in declarative apply; an
+#   older one ignores the block, and the create then fails.
+# - Federation and the agent namespace cannot be changed once it is enabled.
+# - Adding the block to an existing agent rotates the agent credentials. If
+#   autoUpgradeDisabled is true, re-apply the agent manifests afterwards.
+---
+apiVersion: core.akuity.crossplane.io/v1alpha1
+kind: KargoInstance
+metadata:
+  name: my-federated-agent-instance
+spec:
+  forProvider:
+    name: my-federated-agent-instance
+    kargo:
+      description: "My Kargo instance."
+      # Federation needs at least v1.10.17-ak.1 on Kargo 1.10.
+      version: "v1.10.17-ak.1"
+  providerConfigRef:
+    name: akuity
+---
+apiVersion: core.akuity.crossplane.io/v1alpha1
+kind: KargoAgent
+metadata:
+  name: my-federated-agent
+spec:
+  forProvider:
+    kargoInstanceRef:
+      name: "my-federated-agent-instance"
+    name: "my-federated-agent"
+    namespace: "akuity"
+    kargoAgentSpec:
+      data:
+        size: small
+        federation:
+          # The OIDC issuer of the cluster the agent runs in.
+          issuer: "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE"
+          # Or jwks with the key set as a JSON string. With neither, the keys
+          # are discovered from the issuer.
+          jwksUrl: "https://oidc.eks.us-west-2.amazonaws.com/id/EXAMPLE/keys"
+          # Extra service accounts, besides the default one, that promotion
+          # pods may run as.
+          promotionServiceAccounts:
+            - kargo-promoter
+    kubeconfigSecretRef:
+      name: workload-kubeconfig
+      namespace: crossplane-system
+    removeAgentResourcesOnDestroy: true
+  providerConfigRef:
+    name: akuity

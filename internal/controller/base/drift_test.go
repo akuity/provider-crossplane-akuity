@@ -78,6 +78,25 @@ func TestDriftSpec_NormalizeRunsBeforeEqual(t *testing.T) {
 	assert.Equal(t, "from-server", desired.Name)
 }
 
+func TestDriftSpec_ExactCheckSeesWhatTheBaselineIgnores(t *testing.T) {
+	// The baseline reads "01" and "1" as the same quantity.
+	desired := driftSample{Name: "01"}
+	observed := driftSample{Name: "1"}
+
+	ok, err := DriftSpec[driftSample]{}.UpToDate(context.Background(), &desired, &observed)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	spec := DriftSpec[driftSample]{
+		Exact: []func(desired, observed *driftSample) bool{
+			func(desired, observed *driftSample) bool { return desired.Name == observed.Name },
+		},
+	}
+	ok, err = spec.UpToDate(context.Background(), &desired, &observed)
+	require.NoError(t, err)
+	assert.False(t, ok)
+}
+
 func TestDriftSpec_SideCheckFalseBlocksUpToDate(t *testing.T) {
 	desired := driftSample{Name: "a"}
 	observed := driftSample{Name: "a"}
