@@ -5,11 +5,24 @@ on:
     types:
       - published
 
+permissions:
+  contents: read
+
 jobs:
   build-and-release-artifacts:
     runs-on: ubuntu-latest
 
     steps:
+      # Later steps pass the tag to make and the shell as VERSION.
+      - name: Check Release Tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "Release tag ${TAG} is not vX.Y.Z or vX.Y.Z-rc.N." >&2
+            exit 1
+          fi
+
       - name: Setup QEMU
         uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
         with:
@@ -20,22 +33,31 @@ jobs:
         with:
           install: true
 
-      - name: Login to Google Artifact Registry
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
-        with:
-          registry: us-docker.pkg.dev
-          username: ${{ secrets.ARTIFACT_REGISTRY_USERNAME }}
-          password: ${{ secrets.ARTIFACT_REGISTRY_PASSWORD }}
-
-      - name: Login to Upbound Marketplace
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
-        with:
-          registry: xpkg.upbound.io
-          username: ${{ secrets.XPKG_MARKETPLACE_ACCESS_ID }}
-          password: ${{ secrets.XPKG_MARKETPLACE_TOKEN }}
-
-      - name: Install Crane
-        uses: imjasonh/setup-crane@6da1ae018866400525525ce74ff892880c099987 # v0.5
+      # These tools build and push the package, so each download is checked
+      # against a pinned checksum.
+      - name: Install Release Tools
+        env:
+          # Keep in sync with CROSSPLANE_CLI_VERSION in the Makefile.
+          CROSSPLANE_CLI_VERSION: v2.5.0
+          CROSSPLANE_CLI_SHA256: 065dd6b40c9ea5fc71e49900d5c924cc0bec7f58375922ddbde6b402f292347e
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+          UP_VERSION: v0.47.0
+          UP_SHA256: 4fdcde55d65f7ef4bf918137060ba503a201de5adfe878d3ec4941b367e25ac5
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          curl -fsSLo crossplane "https://cli.crossplane.io/stable/${CROSSPLANE_CLI_VERSION}/bin/linux_amd64/crossplane"
+          curl -fsSLo crane.tar.gz "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          curl -fsSLo up "https://cli.upbound.io/stable/${UP_VERSION}/bin/linux_amd64/up"
+          sha256sum --check --strict <<EOF
+          ${CROSSPLANE_CLI_SHA256}  crossplane
+          ${CRANE_SHA256}  crane.tar.gz
+          ${UP_SHA256}  up
+          EOF
+          tar -xzf crane.tar.gz crane
+          sudo install -m 0755 crossplane crane up /usr/local/bin/
+          up version --client
 
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -68,20 +90,32 @@ jobs:
       - name: Vendor Dependencies
         run: make vendor vendor.check
 
+      # CROSSPLANE_CLI points the build at the CLI installed above instead of
+      # letting it download its own copy.
       - name: Build Artifacts
-        run: make -j2 build.all
+        run: make -j2 build.all CROSSPLANE_CLI=/usr/local/bin/crossplane
         env:
           # We're using docker buildx, which doesn't actually load the images it
           # builds by default. Specifying --load does so.
           BUILD_ARGS: "--load"
           VERSION: ${{ github.ref_name }}
 
+      - name: Login to Google Artifact Registry
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: us-docker.pkg.dev
+          username: ${{ secrets.ARTIFACT_REGISTRY_USERNAME }}
+          password: ${{ secrets.ARTIFACT_REGISTRY_PASSWORD }}
+
+      - name: Login to Upbound Marketplace
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+        with:
+          registry: xpkg.upbound.io
+          username: ${{ secrets.XPKG_MARKETPLACE_ACCESS_ID }}
+          password: ${{ secrets.XPKG_MARKETPLACE_TOKEN }}
+
       - name: Publish to Google Artifact Registry
-        run: |
-          set -euo pipefail
-          curl -sL https://raw.githubusercontent.com/crossplane/cli/v2.5.0/install.sh | XP_VERSION=v2.5.0 sh
-          sudo mv crossplane /usr/local/bin
-          make akuity-publish.gar
+        run: make akuity-publish.gar
         env:
           VERSION: ${{ github.ref_name }}
 
@@ -89,15 +123,6 @@ jobs:
         run: make akuity-publish.marketplace
         env:
           VERSION: ${{ github.ref_name }}
-
-      - name: Install Upbound CLI
-        env:
-          UP_VERSION: v0.47.0
-        run: |
-          set -euo pipefail
-          curl -sL https://cli.upbound.io | VERSION=${UP_VERSION} sh
-          sudo mv up /usr/local/bin/up
-          up version --client
 
       - name: Append Marketplace Extensions
         run: make akuity-publish.marketplace.extensions
