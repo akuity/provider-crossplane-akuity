@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/akuityio/provider-crossplane-akuity/apis"
+	"github.com/akuityio/provider-crossplane-akuity/internal/clients/kube"
 	akuity "github.com/akuityio/provider-crossplane-akuity/internal/controller"
 	"github.com/akuityio/provider-crossplane-akuity/internal/controller/ratelimit"
 )
@@ -63,6 +64,8 @@ func main() {
 		maxReconcileRate        = app.Flag("max-reconcile-rate", "The global maximum rate per second at which resources may checked for drift from the desired state.").Default("10").Int()
 
 		enableSecretCache = app.Flag("enable-secret-cache", "Enable caching of Secret objects. When true, Secrets are served from the informer cache instead of direct API calls. This reduces API server load but increases memory usage.").Default("true").Envar("ENABLE_SECRET_CACHE").Bool()
+
+		allowLocalKubeconfigCredentials = app.Flag("allow-local-kubeconfig-credentials", "Accept kubeconfig Secrets that reference local files or use credential plugins in the provider pod (tokenFile, exec, auth-provider, and certificate, key or CA file paths). When false, a kubeconfig must carry its credentials inline.").Default("false").Bool()
 	)
 	kingpin.MustParse(app.Parse(os.Args[1:]))
 
@@ -146,6 +149,10 @@ func main() {
 			MRMetrics:               metricRecorder,
 			MRStateMetrics:          stateMetrics,
 		},
+	}
+
+	if *allowLocalKubeconfigCredentials {
+		o.Features.Enable(kube.FeatureLocalKubeconfigCredentials)
 	}
 
 	canSafeStart, err := canWatchCRD(context.Background(), mgr)

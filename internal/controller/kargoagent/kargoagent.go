@@ -312,6 +312,7 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 	logger := o.Logger.WithValues("controller", name)
 	recorder := event.NewRecorder(mgr, name)
 
+	allowLocalKubeconfigCredentials := o.Features.Enabled(kube.FeatureLocalKubeconfigCredentials)
 	conn := &base.Connector[*v1alpha1.KargoAgent]{
 		Kube:      mgr.GetClient(),
 		Usage:     resource.NewLegacyProviderConfigUsageTracker(mgr.GetClient(), &apisv1alpha1.ProviderConfigUsage{}),
@@ -319,7 +320,10 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 		Recorder:  recorder,
 		NewClient: base.DefaultClientFactory,
 		Build: func(ac akuity.Client, kube client.Client, l logging.Logger, r event.Recorder) managed.TypedExternalClient[*v1alpha1.KargoAgent] {
-			return &external{ExternalClient: base.NewExternalClient(ac, kube, l, r)}
+			return &external{
+				ExternalClient:                  base.NewExternalClient(ac, kube, l, r),
+				allowLocalKubeconfigCredentials: allowLocalKubeconfigCredentials,
+			}
 		},
 	}
 
@@ -347,6 +351,7 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 
 type external struct {
 	base.ExternalClient
+	allowLocalKubeconfigCredentials bool
 }
 
 func (e *external) Observe(ctx context.Context, mg *v1alpha1.KargoAgent) (managed.ExternalObservation, error) { //nolint:gocyclo
@@ -712,6 +717,7 @@ func (e *external) installAgentManifests(ctx context.Context, mg *v1alpha1.Kargo
 	if err != nil {
 		return fmt.Errorf("could not get kargo agent manifests to %s: %w", applyVerb(del), err)
 	}
+	target.AllowLocalCredentials = e.allowLocalKubeconfigCredentials
 	if err := kube.ApplyManifestsToTarget(ctx, e.Kube, e.Logger, target, manifests, del); err != nil {
 		return fmt.Errorf("could not %s kargo agent manifests: %w", applyVerb(del), err)
 	}

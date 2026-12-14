@@ -124,7 +124,8 @@ func IndexStructs(in []*structpb.Struct) (map[Identity]map[string]any, error) {
 		obj := s.AsMap()
 		id, err := identityOf(obj)
 		if err != nil {
-			return nil, fmt.Errorf("struct %d: %w", i, err)
+			kind, _ := obj["kind"].(string)
+			return nil, fmt.Errorf("struct %d (kind %q): %w", i, kind, err)
 		}
 		if _, dup := out[id]; dup {
 			// The gateway shouldn't return duplicates, but a defensive

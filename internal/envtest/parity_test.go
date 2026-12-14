@@ -51,8 +51,6 @@ func mustRawExt(t *testing.T, obj map[string]interface{}) runtime.RawExtension {
 	return runtime.RawExtension{Raw: b}
 }
 
-func strPtr(s string) *string { return &s }
-
 // TestInstance_RepoCredentialExplicitNamesMustMatchRegex exercises the
 // CEL rule on explicit repo credential names. Omitted names still fall
 // back to secretRef.name and are validated by the controller because
@@ -201,7 +199,7 @@ func TestKargoInstance_DexMutualExclusion(t *testing.T) {
 					Version:     "v1.4.0",
 					OidcConfig: &crossplanetypes.KargoOidcConfig{
 						DexConfigSecret: map[string]crossplanetypes.Value{
-							"client-secret": {Value: strPtr("inline-secret")},
+							"client-secret": {Value: new("inline-secret")},
 						},
 						DexConfigSecretRef: &xpv2.SecretReference{Namespace: "akuity", Name: "dex-creds"},
 					},
@@ -241,7 +239,7 @@ func TestKargoInstance_DexMutualExclusion(t *testing.T) {
 					Version:     "v1.4.0",
 					OidcConfig: &crossplanetypes.KargoOidcConfig{
 						DexConfigSecret: map[string]crossplanetypes.Value{
-							"client-secret": {Value: strPtr("inline-secret")},
+							"client-secret": {Value: new("inline-secret")},
 						},
 					},
 				},
