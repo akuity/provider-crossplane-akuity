@@ -178,8 +178,24 @@ func driftSpec() base.DriftSpec[v1alpha1.KargoInstanceParameters] {
 			if desired.Kargo.KargoInstanceSpec.DefaultShardAgent == "" {
 				desired.Kargo.KargoInstanceSpec.DefaultShardAgent = observed.Kargo.KargoInstanceSpec.DefaultShardAgent
 			}
+			// Export never returns the inline dex secret values, and the
+			// diff is logged. Compare copies without them; a change is
+			// detected through the secret hash instead.
+			desired.Kargo.OidcConfig = withoutInlineDexSecret(desired.Kargo.OidcConfig)
+			observed.Kargo.OidcConfig = withoutInlineDexSecret(observed.Kargo.OidcConfig)
 		},
 	}
+}
+
+// withoutInlineDexSecret returns a copy, so the spec and status that
+// share the pointer keep their values.
+func withoutInlineDexSecret(in *crossplanetypes.KargoOidcConfig) *crossplanetypes.KargoOidcConfig {
+	if in == nil || in.DexConfigSecret == nil {
+		return in
+	}
+	out := *in
+	out.DexConfigSecret = nil
+	return &out
 }
 
 // errSecretInKargoResources is surfaced when a user puts a v1/Secret
@@ -298,16 +314,19 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.KargoInstance) (man
 	}
 	base.SetHealthCondition(mg, mg.Status.AtProvider.HealthStatus.Code == 1)
 
-	var exp *kargov1.ExportKargoInstanceResponse
+	var (
+		exp       *kargov1.ExportKargoInstanceResponse
+		exportErr error
+	)
 	if ki.GetId() != "" {
 		// ExportKargoInstance returns the same Kargo object shape that
 		// ApplyKargoInstance accepts. Use it as the primary observed
 		// config source for struct drift and AtProvider.Kargo. If the
 		// export endpoint is transiently unavailable, fall back to Get so
 		// observation still progresses and the next poll retries Export.
-		exp, err = e.Client.ExportKargoInstance(ctx, ki.GetId(), mg.Status.AtProvider.Workspace)
-		if err != nil {
-			e.Logger.Debug("KargoInstance export failed; falling back to GetKargoInstance for primary drift", "err", err)
+		exp, exportErr = e.Client.ExportKargoInstance(ctx, ki.GetId(), mg.Status.AtProvider.Workspace)
+		if exportErr != nil {
+			e.Logger.Debug("KargoInstance export failed; falling back to GetKargoInstance for primary drift", "err", exportErr)
 		} else {
 			exportActual, found, xerr := exportToSpec(ki, exp)
 			if xerr != nil {
@@ -337,8 +356,8 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.KargoInstance) (man
 	// DexConfigSecretRef lives nested under spec.oidcConfig and is
 	// spec-only; carry it forward so the struct comparison doesn't
 	// flag it as drift. Inline spec.oidcConfig.dexConfigSecret values
-	// DO round-trip through ExportKargoInstance, so they stay under the
-	// control of the comparator.
+	// are not returned by ExportKargoInstance either; driftSpec drops
+	// them from the compare and the SecretHash in AtProvider catches a change.
 	if desired := mg.Spec.ForProvider.Kargo.OidcConfig; desired != nil && desired.DexConfigSecretRef != nil {
 		if actual.Kargo.OidcConfig == nil {
 			actual.Kargo.OidcConfig = &crossplanetypes.KargoOidcConfig{}
@@ -368,20 +387,40 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.KargoInstance) (man
 		return managed.ExternalObservation{}, err
 	}
 
+	// Secret rotation is checked before the export-based checks so an export
+	// problem cannot hold back the re-Apply a rotation needs. Skipped while
+	// deleting: an unresolvable Secret would keep Crossplane from calling Delete.
+	if upToDate && !meta.WasDeleted(mg) {
+		sec, serr := resolveKargoSecrets(ctx, e.Kube, mg)
+		if serr != nil {
+			mg.SetConditions(xpv2.ReconcileError(serr))
+			return managed.ExternalObservation{}, serr
+		}
+		if sec.Hash() != getSecretHash(mg) {
+			e.Logger.Debug("KargoInstance secret hash changed; forcing re-Apply",
+				"previous", getSecretHash(mg), "current", sec.Hash())
+			upToDate = false
+		}
+	}
+
 	// Export-based drift check runs when the user has spec-level
 	// opinions on either kargoConfigMap or kargoResources. A single
 	// Export serves both, minimizing gateway round-trips.
 	// kargoConfigMap is key-additive: desired keys must match
 	// observed, platform-added keys are ignored, and removing a key
 	// from spec means "stop managing this key" rather than "clear it
-	// on the platform".
+	// on the platform". Skipped while deleting: drift is irrelevant then,
+	// and an error would keep Crossplane from calling Delete.
 	needsExport := len(mg.Spec.ForProvider.KargoConfigMap) > 0 ||
 		len(mg.Spec.ForProvider.Resources) > 0
-	if upToDate && needsExport {
+	if upToDate && needsExport && !meta.WasDeleted(mg) {
+		if exportErr != nil {
+			// These checks need the export. Report the failure instead of
+			// up to date; an error does not trigger Update.
+			mg.SetConditions(xpv2.ReconcileError(exportErr))
+			return managed.ExternalObservation{}, exportErr
+		}
 		if exp == nil {
-			// A failed Export on an otherwise-healthy instance is
-			// recoverable; leaving upToDate=true lets the next poll
-			// retry rather than stampede Apply on a transient error.
 			e.Logger.Debug("KargoInstance export unavailable; deferring child-drift check")
 		} else {
 			if len(mg.Spec.ForProvider.KargoConfigMap) > 0 {
@@ -411,18 +450,6 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.KargoInstance) (man
 		}
 	}
 
-	if upToDate {
-		sec, serr := resolveKargoSecrets(ctx, e.Kube, mg)
-		if serr != nil {
-			mg.SetConditions(xpv2.ReconcileError(serr))
-			return managed.ExternalObservation{}, serr
-		}
-		if sec.Hash() != getSecretHash(mg) {
-			e.Logger.Debug("KargoInstance secret hash changed; forcing re-Apply",
-				"previous", getSecretHash(mg), "current", sec.Hash())
-			upToDate = false
-		}
-	}
 	if !upToDate {
 		if obs, err, ok := e.suppressTerminalWrite(ctx, mg); ok {
 			return obs, err
@@ -885,10 +912,7 @@ func kargoResourcesUpToDate(desired []runtime.RawExtension, exp *kargov1.ExportK
 	for _, group := range groups {
 		idx, err := children.IndexStructs(group)
 		if err != nil {
-			// Defer the failure to the Apply path rather than failing
-			// the reconcile loop on a transient decode issue.
-			//nolint:nilerr // Defer transient decode failures to Apply.
-			return true, children.DriftReport{}, nil
+			return false, children.DriftReport{}, fmt.Errorf("exported resources: %w", err)
 		}
 		maps.Copy(observedAll, idx)
 	}
@@ -1077,6 +1101,10 @@ type resolvedKargoSecrets struct {
 	// stays zero and the generated converter handles the wire shape
 	// directly.
 	DexConfig kargoResolvedSecret
+	// DexConfigInline is the deprecated inline
+	// spec.oidcConfig.dexConfigSecret. It is only hashed here; the
+	// generated converter puts it on the wire.
+	DexConfigInline map[string]crossplanetypes.Value
 	// RepoCredentials is the resolved form of every
 	// spec.forProvider.kargoRepoCredentialSecretRefs entry. The
 	// controller synthesizes one labeled Kargo Secret per entry
@@ -1093,10 +1121,29 @@ func (r resolvedKargoSecrets) Hash() string {
 	kh := kargoHashOne(r.Kargo)
 	dh := kargoHashOne(r.DexConfig)
 	rh := kargoHashRepoCreds(r.RepoCredentials)
-	if kh == "" && dh == "" && rh == "" {
+	ih := kargoHashInlineDex(r.DexConfigInline)
+	if kh == "" && dh == "" && rh == "" && ih == "" {
 		return ""
 	}
-	return secrets.Hash(map[string]string{"kargo": kh, "dex": dh, "repoCreds": rh})
+	parts := map[string]string{"kargo": kh, "dex": dh, "repoCreds": rh}
+	// Added only when set, so the digest of every other resource is unchanged.
+	if ih != "" {
+		parts["dexInline"] = ih
+	}
+	return secrets.Hash(parts)
+}
+
+// Hash nil and empty values differently: nil deletes the key.
+func kargoHashInlineDex(in map[string]crossplanetypes.Value) string {
+	data := make(map[string]string, len(in))
+	for k, v := range in {
+		if v.Value == nil {
+			data[k] = "unset"
+			continue
+		}
+		data[k] = "set:" + *v.Value
+	}
+	return secrets.Hash(data)
 }
 
 func kargoHashOne(s kargoResolvedSecret) string {
@@ -1152,6 +1199,9 @@ func resolveKargoSecrets(ctx context.Context, kube client.Client, mg *v1alpha1.K
 		return out, secrets.AsTerminalIfConfig(derr)
 	} else if dex != nil {
 		out.DexConfig = *dex
+	}
+	if oidc := mg.Spec.ForProvider.Kargo.OidcConfig; oidc != nil && len(oidc.DexConfigSecret) > 0 {
+		out.DexConfigInline = oidc.DexConfigSecret
 	}
 	if refs := mg.Spec.ForProvider.KargoRepoCredentialSecretRefs; len(refs) > 0 {
 		creds, rerr := resolveKargoRepoCreds(ctx, kube, refs)
@@ -1304,7 +1354,7 @@ func normalizeKargoSecretData(data map[string]string) (map[string]string, error)
 	for k, v := range data {
 		canonical, ok := v1alpha1.KargoSecretAllowedKeys[k]
 		if !ok {
-			return nil, fmt.Errorf("unsupported kargoSecret key %q: only %s are accepted", k, kargoSecretAllowedKeysMessage())
+			return nil, fmt.Errorf("kargoSecret has an unsupported key: only %s are accepted", kargoSecretAllowedKeysMessage())
 		}
 		if existing, dup := out[canonical]; dup && existing != v {
 			return nil, fmt.Errorf("kargoSecret carries conflicting aliases for %q", canonical)

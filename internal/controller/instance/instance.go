@@ -180,8 +180,9 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.Instance) (managed.
 	// digest against the last-applied hash. A difference means the user
 	// rotated one of the Secrets; we flip UpToDate=false so the reconciler
 	// fires Update, which re-resolves, re-Applies with the new payload,
-	// and refreshes SecretHash.
-	if isUpToDate {
+	// and refreshes SecretHash. Skipped while deleting: an unresolvable
+	// Secret would keep Crossplane from calling Delete.
+	if isUpToDate && !meta.WasDeleted(mg) {
 		sec, serr := resolveInstanceSecrets(ctx, e.Kube, mg)
 		if serr != nil {
 			mg.SetConditions(xpv2.ReconcileError(serr))
@@ -204,8 +205,9 @@ func (e *external) Observe(ctx context.Context, mg *v1alpha1.Instance) (managed.
 	// already-fetched Export response and report drift if any desired
 	// child is missing or not subset-matched on the gateway. Removing
 	// an entry from spec is intentionally not drift; operators must
-	// delete via the Akuity platform UI.
-	if isUpToDate && len(mg.Spec.ForProvider.Resources) > 0 {
+	// delete via the Akuity platform UI. Skipped while deleting: drift is
+	// irrelevant then, and an error would keep Crossplane from calling Delete.
+	if isUpToDate && len(mg.Spec.ForProvider.Resources) > 0 && !meta.WasDeleted(mg) {
 		ok, report, rerr := argocdResourcesUpToDate(mg.Spec.ForProvider.Resources, akuityExportedInstance)
 		if rerr != nil {
 			mg.SetConditions(xpv2.ReconcileError(rerr))

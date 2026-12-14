@@ -491,6 +491,10 @@ spec:
                                               type: object
                                             type: array
                                         type: object
+                                      inheritArgocdSubscriptionTriggers:
+                                        items:
+                                          type: string
+                                        type: array
                                       runbookRepos:
                                         items:
                                           properties:
@@ -1558,6 +1562,10 @@ spec:
                                               type: object
                                             type: array
                                         type: object
+                                      inheritArgocdSubscriptionTriggers:
+                                        items:
+                                          type: string
+                                        type: array
                                       runbookRepos:
                                         items:
                                           properties:

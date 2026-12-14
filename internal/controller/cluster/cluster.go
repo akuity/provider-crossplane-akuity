@@ -57,6 +57,7 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 	logger := o.Logger.WithValues("controller", name)
 	recorder := event.NewRecorder(mgr, name)
 
+	allowLocalKubeconfigCredentials := o.Features.Enabled(kube.FeatureLocalKubeconfigCredentials)
 	conn := &base.Connector[*v1alpha1.Cluster]{
 		Kube:      mgr.GetClient(),
 		Usage:     resource.NewLegacyProviderConfigUsageTracker(mgr.GetClient(), &apisv1alpha1.ProviderConfigUsage{}),
@@ -64,7 +65,10 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 		Recorder:  recorder,
 		NewClient: base.DefaultClientFactory,
 		Build: func(ac akuity.Client, kube client.Client, l logging.Logger, r event.Recorder) managed.TypedExternalClient[*v1alpha1.Cluster] {
-			return &external{ExternalClient: base.NewExternalClient(ac, kube, l, r)}
+			return &external{
+				ExternalClient:                  base.NewExternalClient(ac, kube, l, r),
+				allowLocalKubeconfigCredentials: allowLocalKubeconfigCredentials,
+			}
 		},
 	}
 
@@ -92,6 +96,7 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 
 type external struct {
 	base.ExternalClient
+	allowLocalKubeconfigCredentials bool
 }
 
 func (e *external) Observe(ctx context.Context, mg *v1alpha1.Cluster) (managed.ExternalObservation, error) { //nolint:gocyclo
@@ -301,7 +306,6 @@ func (e *external) Create(ctx context.Context, mg *v1alpha1.Cluster) (managed.Ex
 			"clusterName", mg.Name,
 			"instanceID", mg.Spec.ForProvider.InstanceID,
 		)
-		e.Logger.Debug(clusterManifests)
 		if err := e.applyClusterManifests(ctx, *mg, clusterManifests, false); err != nil {
 			rollback("apply-manifests", true)
 			return managed.ExternalCreation{}, e.RecordTerminalWrite(key, reason.ClassifyManifestInstallError(fmt.Errorf("could not apply cluster manifests: %w", err)))
@@ -621,7 +625,9 @@ func targetKubeConfig(mg v1alpha1.Cluster) kube.TargetKubeConfig {
 }
 
 func (e *external) applyClusterManifests(ctx context.Context, mg v1alpha1.Cluster, clusterManifests string, delete bool) error {
-	return kube.ApplyManifestsToTarget(ctx, e.Kube, e.Logger, targetKubeConfig(mg), clusterManifests, delete)
+	target := targetKubeConfig(mg)
+	target.AllowLocalCredentials = e.allowLocalKubeconfigCredentials
+	return kube.ApplyManifestsToTarget(ctx, e.Kube, e.Logger, target, clusterManifests, delete)
 }
 
 // driftSpec is the Cluster drift-detection recipe. Normalize bridges

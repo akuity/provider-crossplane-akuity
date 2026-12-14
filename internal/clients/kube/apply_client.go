@@ -1,9 +1,12 @@
 package kube
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/restmapper"
@@ -73,8 +77,7 @@ func NewApplyClient(dynamicClient dynamic.Interface, clientset kubernetes.Interf
 }
 
 func (a ApplyClient) ApplyManifests(ctx context.Context, manifests string, delete bool) error {
-	separatedManifests := strings.Split(manifests, "---")
-	objects, err := getObjectsFromManifests(separatedManifests)
+	objects, err := getObjectsFromManifests(manifests)
 	if err != nil {
 		return err
 	}
@@ -111,24 +114,35 @@ func (a ApplyClient) ApplyManifests(ctx context.Context, manifests string, delet
 	return nil
 }
 
-func getObjectsFromManifests(manifests []string) ([]runtime.Object, error) {
+func getObjectsFromManifests(manifests string) ([]runtime.Object, error) {
 	decode := scheme.Codecs.UniversalDeserializer().Decode
+	reader := utilyaml.NewYAMLReader(bufio.NewReader(strings.NewReader(manifests)))
 	objects := make([]runtime.Object, 0)
 
-	for _, manifest := range manifests {
-		if manifest == "" {
+	for {
+		manifest, err := reader.Read()
+		if err == io.EOF {
+			return objects, nil
+		}
+		if err != nil {
+			return objects, fmt.Errorf("failed to read manifest: %w", err)
+		}
+		data, err := utilyaml.ToJSON(manifest)
+		if err != nil {
+			return objects, fmt.Errorf("failed to unmarshal manifest: %w", err)
+		}
+		// A document holding only separators, comments or whitespace converts to null.
+		if bytes.Equal(data, []byte("null")) {
 			continue
 		}
 
-		object, _, err := decode([]byte(manifest), nil, nil)
+		object, _, err := decode(data, nil, nil)
 		if err != nil {
 			return objects, fmt.Errorf("failed to unmarshal manifest: %w", err)
 		}
 
 		objects = append(objects, object)
 	}
-
-	return objects, nil
 }
 
 func parseObject(object runtime.Object) (applyObject, error) {

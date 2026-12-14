@@ -590,10 +590,7 @@ func argocdResourcesUpToDate(desired []runtime.RawExtension, exp *argocdv1.Expor
 	for _, group := range groups {
 		idx, err := children.IndexStructs(group)
 		if err != nil {
-			// Defer the failure to the Apply path rather than failing
-			// the reconcile loop on a transient decode issue.
-			//nolint:nilerr // Defer transient decode failures to Apply.
-			return true, children.DriftReport{}, nil
+			return false, children.DriftReport{}, fmt.Errorf("exported resources: %w", err)
 		}
 		maps.Copy(observedAll, idx)
 	}
