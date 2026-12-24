@@ -72,7 +72,8 @@ type ClusterParameters struct {
 	// configuration when the managed cluster is the provider cluster.
 	EnableInClusterKubeConfig bool `json:"enableInClusterKubeconfig,omitempty"`
 	// RemoveAgentResourcesOnDestroy removes Akuity agent Kubernetes
-	// resources from the managed cluster during deletion. Defaults to true.
+	// resources from the managed cluster during deletion. Defaults to
+	// false. Only effective when a kubeconfig source is configured.
 	RemoveAgentResourcesOnDestroy bool `json:"removeAgentResourcesOnDestroy,omitempty"`
 }
 

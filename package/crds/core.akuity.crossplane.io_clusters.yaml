@@ -296,7 +296,8 @@ spec:
                   removeAgentResourcesOnDestroy:
                     description: |-
                       RemoveAgentResourcesOnDestroy removes Akuity agent Kubernetes
-                      resources from the managed cluster during deletion. Defaults to true.
+                      resources from the managed cluster during deletion. Defaults to
+                      false. Only effective when a kubeconfig source is configured.
                     type: boolean
                 required:
                 - name

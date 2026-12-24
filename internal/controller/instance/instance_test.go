@@ -30,7 +30,11 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	argocdv1 "github.com/akuity/api-client-go/pkg/api/gen/argocd/v1"
 	health "github.com/akuity/api-client-go/pkg/api/gen/types/status/health/v1"
@@ -710,6 +714,84 @@ func TestObserve_InstanceUpToDate(t *testing.T) {
 	resp, err := e.Observe(ctx, &managedInstance)
 	require.NoError(t, err)
 	assert.Equal(t, managed.ExternalObservation{ResourceExists: true, ResourceUpToDate: true}, resp)
+}
+
+func TestObserve_UnindexableExportedResources(t *testing.T) {
+	for name, tc := range map[string]struct {
+		deleting bool
+		wantErr  string
+	}{
+		"observe fails":         {wantErr: `exported resources: struct 0 (kind "AppProject"): missing metadata.name`},
+		"delete is not blocked": {deleting: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, mc := newExt(t)
+
+			managedInstance := *fixtures.CrossplaneManagedInstance.DeepCopy()
+			managedInstance.ObjectMeta = metav1.ObjectMeta{
+				Annotations: map[string]string{
+					"crossplane.io/external-name": fixtures.InstanceName,
+				},
+			}
+			managedInstance.Spec.ForProvider.Resources = []runtime.RawExtension{
+				mustRawMap(t, map[string]any{
+					"apiVersion": argocdAPIVersion, "kind": argocdKindApplication,
+					"metadata": map[string]any{"name": "guestbook"},
+				}),
+			}
+			if tc.deleting {
+				now := metav1.Now()
+				managedInstance.SetDeletionTimestamp(&now)
+			}
+
+			mc.EXPECT().GetInstance(ctx, fixtures.InstanceName).
+				Return(fixtures.AkuityInstance, nil).Times(1)
+			mc.EXPECT().ExportInstance(ctx, fixtures.InstanceName).
+				Return(&argocdv1.ExportInstanceResponse{
+					AppProjects: []*structpb.Struct{
+						mustStruct(t, map[string]any{
+							"apiVersion": argocdAPIVersion, "kind": argocdKindAppProject,
+							"metadata": map[string]any{},
+						}),
+					},
+				}, nil).Times(1)
+
+			resp, err := e.Observe(ctx, &managedInstance)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				synced := managedInstance.GetCondition(xpv2.TypeSynced)
+				assert.Equal(t, corev1.ConditionFalse, synced.Status)
+				assert.Equal(t, xpv2.ReasonReconcileError, synced.Reason)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, resp.ResourceExists)
+		})
+	}
+}
+
+func TestObserve_DeleteNotBlockedByUnresolvableSecret(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	e, mc := newExt(t)
+	e.Kube = fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	managedInstance := *fixtures.CrossplaneManagedInstance.DeepCopy()
+	now := metav1.Now()
+	managedInstance.ObjectMeta = metav1.ObjectMeta{
+		Annotations:       map[string]string{"crossplane.io/external-name": fixtures.InstanceName},
+		DeletionTimestamp: &now,
+	}
+	managedInstance.Spec.ForProvider.ArgoCDSecretRef = &xpv2.SecretReference{Namespace: "ns", Name: "argocd-secret"}
+
+	mc.EXPECT().GetInstance(ctx, fixtures.InstanceName).
+		Return(fixtures.AkuityInstance, nil).Times(1)
+	mc.EXPECT().ExportInstance(ctx, fixtures.InstanceName).
+		Return(&argocdv1.ExportInstanceResponse{}, nil).Times(1)
+
+	resp, err := e.Observe(ctx, &managedInstance)
+	require.NoError(t, err)
+	assert.True(t, resp.ResourceExists)
 }
 
 func TestObserve_InstanceNotUpToDate(t *testing.T) {

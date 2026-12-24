@@ -73,7 +73,7 @@ The install is a create-time operation. The provider applies the manifests befor
 
 Updates to the managed resource do not reapply generated manifests to the target cluster. If the target cluster needs a fresh generated manifest set, recreate the managed resource or apply the generated manifests through your cluster deployment workflow.
 
-`removeAgentResourcesOnDestroy` removes installed manifests during delete only when a kubeconfig source is configured.
+`removeAgentResourcesOnDestroy` removes installed manifests during delete only when a kubeconfig source is configured. The kubeconfig Secret is checked again at that point. While it holds a kubeconfig the provider rejects, delete fails before the platform resource is removed, and the managed resource stays in deletion with its finalizer. To finish the delete, correct the Secret, run the provider with `--allow-local-kubeconfig-credentials`, or set `removeAgentResourcesOnDestroy: false`, which leaves the agent resources on the target cluster.
 
 ## Additive Payloads
 
