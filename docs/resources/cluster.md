@@ -55,7 +55,7 @@ If the parent `Instance` sets an agent version pin (`pinnedAgentVersion`), leave
 
 For `small`, `medium`, and `large`, the platform stamps size-profile autoscaler defaults. If `autoscalerConfig` is present for those sizes, the provider treats the platform-observed values as authoritative to avoid drift.
 
-For custom fixed resources, set `clusterSpec.data.size: custom` with `customAgentSizeConfig`. `custom` is a provider-side convenience: the provider sends platform size `large` and generated `kustomization` patches for `argocd-application-controller`, `argocd-repo-server`, and repo-server replicas. Do not combine `custom` with `autoscalerConfig`.
+For custom fixed resources, set `clusterSpec.data.size: custom` with `customAgentSizeConfig`. `custom` is a provider-side convenience: the provider sends platform size `large` and generated `kustomization` patches for `argocd-application-controller`, `argocd-repo-server`, and repo-server replicas. Do not combine `custom` with `autoscalerConfig`. To stop using `custom`, set another `size`: the provider then removes the patches it generated. If `size` is left out, the cluster keeps its current size and patches.
 
 ## Agent Federation
 
