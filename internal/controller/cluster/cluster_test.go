@@ -1073,6 +1073,135 @@ func TestLateInitializeCluster_CustomSizeDoesNotAdoptProjectedFields(t *testing.
 	assert.NotNil(t, desired.ClusterSpec.Data.CustomAgentSizeConfig)
 }
 
+func TestLateInitializeCluster_GeneratedCustomSizePatches(t *testing.T) {
+	const (
+		scaffold = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+		userOwn  = scaffold + `patches:
+- patch: '[{"op": "remove", "path": "/spec/replicas"}]'
+  target:
+    kind: Deployment
+    name: argocd-repo-server
+replicas:
+- count: 2
+  name: argocd-redis
+`
+		// Same target as a generated patch, but it sets no memory limit.
+		handWritten = scaffold + `patches:
+- patch: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: argocd-repo-server
+    spec:
+      template:
+        spec:
+          containers:
+          - name: argocd-repo-server
+            resources:
+              requests:
+                cpu: "2"
+                memory: 4Gi
+  target:
+    kind: Deployment
+    name: argocd-repo-server
+replicas:
+- count: 3
+  name: argocd-repo-server
+`
+	)
+	controller := &generated.Resources{Cpu: "1000m", Mem: "2Gi"}
+	repoServer := &generated.RepoServerCustomAgentSizeConfig{Cpu: "2", Mem: "4Gi", Replicas: 5}
+	project := func(cfg *generated.ClusterCustomAgentSizeConfig, user string) string {
+		out, err := generateClusterCustomSizeKustomization(cfg, user)
+		require.NoError(t, err)
+		return out
+	}
+	both := &generated.ClusterCustomAgentSizeConfig{ApplicationController: controller, RepoServer: repoServer}
+
+	for name, tc := range map[string]struct {
+		size   generated.ClusterSize
+		stored string
+		want   string
+	}{
+		"both components":             {"medium", project(both, ""), scaffold},
+		"application controller only": {"medium", project(&generated.ClusterCustomAgentSizeConfig{ApplicationController: controller}, userOwn), userOwn},
+		"repo server only":            {"auto", project(&generated.ClusterCustomAgentSizeConfig{RepoServer: repoServer}, userOwn), userOwn},
+		"large without patches":       {"large", project(both, userOwn), userOwn},
+		"hand-written patch is kept":  {"medium", handWritten, handWritten},
+		"nothing stored":              {"medium", "", ""},
+		"unset size adopts both":      {"", project(both, userOwn), project(both, userOwn)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var desired, actual v1alpha1.ClusterParameters
+			desired.ClusterSpec.Data.Size = tc.size
+			actual.ClusterSpec.Data.Size = "large"
+			actual.ClusterSpec.Data.Kustomization = tc.stored
+
+			lateInitializeCluster(&desired, actual)
+
+			assert.Equal(t, tc.want, desired.ClusterSpec.Data.Kustomization)
+		})
+	}
+}
+
+// TestUpdate_LeavingCustomSizeDropsGeneratedPatches edits a cluster from
+// custom to medium and feeds what the provider applied back to Observe.
+func TestUpdate_LeavingCustomSizeDropsGeneratedPatches(t *testing.T) {
+	e, mc := newExt(t, nil)
+
+	mg := fixtures.CrossplaneManagedCluster.DeepCopy()
+	mg.ObjectMeta = metav1.ObjectMeta{Annotations: map[string]string{"crossplane.io/external-name": fixtures.ClusterName}}
+	data := &mg.Spec.ForProvider.ClusterSpec.Data
+	data.AutoscalerConfig = nil
+	data.Kustomization = ""
+	data.Size = "custom"
+	data.CustomAgentSizeConfig = &generated.ClusterCustomAgentSizeConfig{
+		ApplicationController: &generated.Resources{Cpu: "4", Mem: "16Gi"},
+		RepoServer:            &generated.RepoServerCustomAgentSizeConfig{Cpu: "2", Mem: "4Gi", Replicas: 5},
+	}
+	applied, err := BuildApplyInstanceRequest(fixtures.InstanceID, mg.Spec.ForProvider)
+	require.NoError(t, err)
+
+	data.Size = "medium"
+	data.CustomAgentSizeConfig = nil
+
+	storedKustomization := func() *structpb.Struct {
+		return applied.GetClusters()[0].GetFields()["spec"].GetStructValue().
+			GetFields()["data"].GetStructValue().GetFields()["kustomization"].GetStructValue()
+	}
+	observe := func(size argocdv1.ClusterSize) (*v1alpha1.Cluster, bool) {
+		got := proto.Clone(fixtures.ArgocdCluster).(*argocdv1.Cluster)
+		got.Data.Size = size
+		got.Data.Kustomization = storedKustomization()
+		mc.EXPECT().GetCluster(ctx, fixtures.InstanceID, fixtures.ClusterName).Return(got, nil).Times(1)
+		mc.EXPECT().ExportInstanceByID(ctx, fixtures.InstanceID).
+			Return(&argocdv1.ExportInstanceResponse{Clusters: applied.GetClusters()}, nil).Times(1)
+		// The runtime does not persist what Observe adopts into the spec.
+		observed := mg.DeepCopy()
+		obs, err := e.Observe(ctx, observed)
+		require.NoError(t, err)
+		return observed, obs.ResourceUpToDate
+	}
+
+	observed, upToDate := observe(argocdv1.ClusterSize_CLUSTER_SIZE_LARGE)
+	require.False(t, upToDate)
+
+	mc.EXPECT().ApplyInstance(ctx, gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *argocdv1.ApplyInstanceRequest) error {
+			applied = req
+			return nil
+		}).Times(1)
+	_, err = e.Update(ctx, observed)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"apiVersion": "kustomize.config.k8s.io/v1beta1",
+		"kind":       "Kustomization",
+	}, storedKustomization().AsMap())
+
+	_, upToDate = observe(argocdv1.ClusterSize_CLUSTER_SIZE_MEDIUM)
+	assert.True(t, upToDate)
+}
+
 func TestKustomizationEquivalent_DefaultedScaffold(t *testing.T) {
 	desired := "resources:\n- namespace.yaml\n"
 	observed := "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- namespace.yaml\n"
