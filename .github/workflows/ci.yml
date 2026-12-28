@@ -310,3 +310,34 @@ jobs:
           # We're using docker buildx, which doesn't actually load the images it
           # builds by default. Specifying --load does so.
           BUILD_ARGS: "--load"
+
+  generated-types:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          # The check needs the merge base of the pull request.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check Generated Types
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        # Only the sync pull request may change the generated types. Bash compares the branch
+        # name exactly: an expression would ignore case.
+        # HEAD is the merge of the pull request (HEAD^2) into its base branch (HEAD^1). The diff
+        # is from the merge base, so a file counts even when the base branch has the same change.
+        run: |
+          if [[ "$HEAD_REF" == "sync-repo" && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
+            exit 0
+          fi
+          changed="$(git diff --name-only --no-renames HEAD^1...HEAD^2 -- internal/types/generated/)"
+          if [[ -n "$changed" ]]; then
+            echo "$changed"
+            echo "::error::Do not change the files in internal/types/generated/. See CONTRIBUTING.md."
+            exit 1
+          fi
