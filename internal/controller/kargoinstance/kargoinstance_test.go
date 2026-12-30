@@ -18,6 +18,7 @@ package kargoinstance
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
@@ -37,6 +38,7 @@ import (
 
 	kargov1 "github.com/akuity/api-client-go/pkg/api/gen/kargo/v1"
 	orgcv1 "github.com/akuity/api-client-go/pkg/api/gen/organization/v1"
+	mcpv1 "github.com/akuity/api-client-go/pkg/api/gen/types/mcp/v1"
 	health "github.com/akuity/api-client-go/pkg/api/gen/types/status/health/v1"
 	"github.com/akuityio/provider-crossplane-akuity/apis/core/v1alpha1"
 	mockclient "github.com/akuityio/provider-crossplane-akuity/internal/clients/akuity/mock"
@@ -372,6 +374,281 @@ func TestKargoResourcesUpToDate_ProjectDescriptionHashDoesNotMaskOtherDrift(t *t
 	require.NoError(t, err)
 	assert.False(t, ok, "hash suppression is limited to Project.spec.description")
 	assert.Len(t, report.Changed, 1)
+}
+
+func TestKargoResourcesUpToDate_UnindexableExportErrors(t *testing.T) {
+	project := map[string]any{
+		"apiVersion": "kargo.akuity.io/v1alpha1",
+		"kind":       "Project",
+		"metadata":   map[string]any{"name": "smoke-proj"},
+	}
+	desired := []runtime.RawExtension{mustRawMap(t, project)}
+
+	for name, tc := range map[string]struct {
+		exp     *kargov1.ExportKargoInstanceResponse
+		wantErr string
+	}{
+		"child without metadata.name": {
+			exp: &kargov1.ExportKargoInstanceResponse{
+				Stages: []*structpb.Struct{
+					mustChildStruct(t, map[string]any{
+						"apiVersion": "kargo.akuity.io/v1alpha1",
+						"kind":       "Stage",
+						"metadata":   map[string]any{"namespace": "smoke-proj"},
+					}),
+				},
+			},
+			wantErr: "missing metadata.name",
+		},
+		"duplicate child": {
+			exp: &kargov1.ExportKargoInstanceResponse{
+				Projects: []*structpb.Struct{mustChildStruct(t, project), mustChildStruct(t, project)},
+			},
+			wantErr: "duplicate child identity",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ok, _, err := kargoResourcesUpToDate(desired, tc.exp, "")
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.False(t, ok)
+		})
+	}
+}
+
+func TestObserve_UnindexableExportedResources(t *testing.T) {
+	for name, tc := range map[string]struct {
+		deleting bool
+		wantErr  string
+	}{
+		"observe fails":         {wantErr: `exported resources: struct 0 (kind "Project"): missing metadata.name`},
+		"delete is not blocked": {deleting: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, mc := newExt(t)
+			ki := newKI()
+			ki.Spec.ForProvider.Resources = []runtime.RawExtension{
+				mustRawMap(t, map[string]any{
+					"apiVersion": "kargo.akuity.io/v1alpha1",
+					"kind":       "Project",
+					"metadata":   map[string]any{"name": "smoke-proj"},
+				}),
+			}
+			meta.SetExternalName(ki, "ki")
+			if tc.deleting {
+				now := metav1.Now()
+				ki.SetDeletionTimestamp(&now)
+			}
+
+			mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+				Id:           "id-1",
+				Name:         "ki",
+				Version:      "v1.0.0",
+				HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+			}, nil)
+			mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").
+				Return(unindexableProjectExport(t), nil).Times(1)
+
+			obs, err := e.Observe(context.Background(), ki)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				synced := ki.GetCondition(xpv2.TypeSynced)
+				assert.Equal(t, corev1.ConditionFalse, synced.Status)
+				assert.Equal(t, xpv2.ReasonReconcileError, synced.Reason)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, obs.ResourceExists)
+		})
+	}
+}
+
+func TestObserve_SecretRotationNotBlockedByUnindexableExport(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "k8s-secret"},
+		Data:       map[string][]byte{"password": []byte("rotated")},
+	}).Build()
+	e, mc := newExt(t)
+	e.Kube = kube
+
+	ki := newKI()
+	ki.Spec.ForProvider.KargoRepoCredentialSecretRefs = repoCredSecretRefs()
+	ki.Spec.ForProvider.Resources = []runtime.RawExtension{
+		mustRawMap(t, map[string]any{
+			"apiVersion": "kargo.akuity.io/v1alpha1",
+			"kind":       "Project",
+			"metadata":   map[string]any{"name": "smoke-proj"},
+		}),
+	}
+	ki.Status.AtProvider.SecretHash = "hash-before-rotation"
+	meta.SetExternalName(ki, "ki")
+
+	mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+		Id:           "id-1",
+		Name:         "ki",
+		Version:      "v1.0.0",
+		HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+	}, nil)
+	mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").
+		Return(unindexableProjectExport(t), nil).Times(1)
+
+	obs, err := e.Observe(context.Background(), ki)
+	require.NoError(t, err)
+	assert.False(t, obs.ResourceUpToDate, "a rotated Secret must trigger Update")
+}
+
+func TestObserve_DeleteNotBlockedByUnresolvableSecret(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	e, mc := newExt(t)
+	e.Kube = fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	ki := newKI()
+	ki.Spec.ForProvider.KargoRepoCredentialSecretRefs = repoCredSecretRefs()
+	meta.SetExternalName(ki, "ki")
+	now := metav1.Now()
+	ki.SetDeletionTimestamp(&now)
+
+	mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+		Id:           "id-1",
+		Name:         "ki",
+		Version:      "v1.0.0",
+		HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+	}, nil)
+	mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").
+		Return(&kargov1.ExportKargoInstanceResponse{}, nil).Times(1)
+
+	obs, err := e.Observe(context.Background(), ki)
+	require.NoError(t, err)
+	assert.True(t, obs.ResourceExists)
+}
+
+func TestObserve_DeleteNotBlockedByKargoConfigMapError(t *testing.T) {
+	e, mc := newExt(t)
+	ki := newKI()
+	ki.Spec.ForProvider.KargoConfigMap = map[string]string{
+		"adminAccountEnabled":   "true",
+		"admin_account_enabled": "false",
+	}
+	meta.SetExternalName(ki, "ki")
+	now := metav1.Now()
+	ki.SetDeletionTimestamp(&now)
+
+	mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+		Id:           "id-1",
+		Name:         "ki",
+		Version:      "v1.0.0",
+		HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+	}, nil)
+	mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").
+		Return(&kargov1.ExportKargoInstanceResponse{}, nil).Times(1)
+
+	obs, err := e.Observe(context.Background(), ki)
+	require.NoError(t, err)
+	assert.True(t, obs.ResourceExists)
+}
+
+func TestObserve_ExportFailureWithExportBasedChecks(t *testing.T) {
+	project := []runtime.RawExtension{mustRawMap(t, map[string]any{
+		"apiVersion": "kargo.akuity.io/v1alpha1",
+		"kind":       "Project",
+		"metadata":   map[string]any{"name": "smoke-proj"},
+	})}
+	for name, tc := range map[string]struct {
+		setup        func(t *testing.T, e *external, ki *v1alpha1.KargoInstance)
+		wantErr      bool
+		wantUpToDate bool
+	}{
+		"resources set": {
+			setup: func(_ *testing.T, _ *external, ki *v1alpha1.KargoInstance) {
+				ki.Spec.ForProvider.Resources = project
+			},
+			wantErr: true,
+		},
+		"kargoConfigMap set": {
+			setup: func(_ *testing.T, _ *external, ki *v1alpha1.KargoInstance) {
+				ki.Spec.ForProvider.KargoConfigMap = map[string]string{"adminAccountEnabled": "true"}
+			},
+			wantErr: true,
+		},
+		"resources set while deleting": {
+			setup: func(_ *testing.T, _ *external, ki *v1alpha1.KargoInstance) {
+				ki.Spec.ForProvider.Resources = project
+				now := metav1.Now()
+				ki.SetDeletionTimestamp(&now)
+			},
+			wantUpToDate: true,
+		},
+		"resources set and a Secret rotated": {
+			setup: func(t *testing.T, e *external, ki *v1alpha1.KargoInstance) {
+				scheme := runtime.NewScheme()
+				require.NoError(t, corev1.AddToScheme(scheme))
+				e.Kube = fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "k8s-secret"},
+					Data:       map[string][]byte{"password": []byte("rotated")},
+				}).Build()
+				ki.Spec.ForProvider.Resources = project
+				ki.Spec.ForProvider.KargoRepoCredentialSecretRefs = repoCredSecretRefs()
+				ki.Status.AtProvider.SecretHash = "hash-before-rotation"
+			},
+			wantUpToDate: false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, mc := newExt(t)
+			ki := newKI()
+			tc.setup(t, e, ki)
+			meta.SetExternalName(ki, "ki")
+
+			mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+				Id:           "id-1",
+				Name:         "ki",
+				Version:      "v1.0.0",
+				HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+			}, nil)
+			mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").
+				Return(nil, errors.Wrap(grpcstatus.Error(codes.Unavailable, "unavailable"), "could not export kargo instance id-1")).
+				Times(1)
+
+			obs, err := e.Observe(context.Background(), ki)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "could not export kargo instance id-1")
+				synced := ki.GetCondition(xpv2.TypeSynced)
+				assert.Equal(t, corev1.ConditionFalse, synced.Status)
+				assert.Equal(t, xpv2.ReasonReconcileError, synced.Reason)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, obs.ResourceExists)
+			assert.Equal(t, tc.wantUpToDate, obs.ResourceUpToDate)
+		})
+	}
+}
+
+// unindexableProjectExport returns an export whose only Project has no name.
+func unindexableProjectExport(t *testing.T) *kargov1.ExportKargoInstanceResponse {
+	t.Helper()
+	return &kargov1.ExportKargoInstanceResponse{
+		Projects: []*structpb.Struct{
+			mustChildStruct(t, map[string]any{
+				"apiVersion": "kargo.akuity.io/v1alpha1",
+				"kind":       "Project",
+				"metadata":   map[string]any{},
+			}),
+		},
+	}
+}
+
+func repoCredSecretRefs() []v1alpha1.KargoRepoCredentialSecretRef {
+	return []v1alpha1.KargoRepoCredentialSecretRef{{
+		NamedSecretReference: v1alpha1.NamedSecretReference{
+			Name:      "repo-github",
+			SecretRef: xpv2.SecretReference{Namespace: "ns", Name: "k8s-secret"},
+		},
+		ProjectNamespace: "platform",
+		CredType:         "git",
+	}}
 }
 
 func TestObserve_EmptyKargoConfigMapIsNoOpinion(t *testing.T) {
@@ -858,6 +1135,80 @@ func TestDriftSpec_NilPresence_OmittedPinAdoptsObservedPin(t *testing.T) {
 			ok, err := driftSpec().UpToDate(context.Background(), &desired, &observed)
 			require.NoError(t, err)
 			assert.Equal(t, tc.upToDate, ok)
+		})
+	}
+}
+
+// GetKargoInstance encodes a false mcpServer.enabled by omitting it, and the
+// CRD requires the field, so status must still carry enabled: false when
+// Observe falls back to Get.
+func TestObserve_GetFallbackKeepsMCPServerEnabledInStatus(t *testing.T) {
+	e, mc := newExt(t)
+	ki := newKI()
+	meta.SetExternalName(ki, "ki")
+
+	mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+		Id:           "id-1",
+		Name:         "ki",
+		Version:      "v1.0.0",
+		HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+		Spec:         &kargov1.KargoInstanceSpec{McpServer: &mcpv1.MCPServerConfig{}},
+	}, nil)
+	mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").
+		Return(nil, errors.New("export down")).Times(1)
+
+	obs, err := e.Observe(context.Background(), ki)
+	require.NoError(t, err)
+	assert.True(t, obs.ResourceUpToDate)
+	got, err := json.Marshal(ki.Status.AtProvider.Kargo.KargoInstanceSpec.McpServer)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"enabled":false}`, string(got))
+}
+
+// The platform stores an empty claim value list as null, Export returns it as
+// null and GetKargoInstance leaves it out, but the CRD requires values.
+func TestObserve_EmptyClaimValuesInStatus(t *testing.T) {
+	for name, exportErr := range map[string]error{
+		"export":       nil,
+		"get fallback": errors.New("export down"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, mc := newExt(t)
+			ki := newKI()
+			meta.SetExternalName(ki, "ki")
+
+			mc.EXPECT().GetKargoInstance(gomock.Any(), "ki").Return(&kargov1.KargoInstance{
+				Id:           "id-1",
+				Name:         "ki",
+				Version:      "v1.0.0",
+				HealthStatus: &health.Status{Code: health.StatusCode_STATUS_CODE_HEALTHY},
+				OidcConfig: &kargov1.KargoOidcConfig{
+					Enabled: true,
+					AdminAccount: &kargov1.KargoPredefinedAccountData{
+						Claims: map[string]*kargov1.KargoPredefinedAccountClaimValue{"groups": {}},
+					},
+				},
+			}, nil)
+			export := mc.EXPECT().ExportKargoInstance(gomock.Any(), "id-1", "ws-cached").Times(1)
+			if exportErr != nil {
+				export.Return(nil, exportErr)
+			} else {
+				export.Return(&kargov1.ExportKargoInstanceResponse{Kargo: mustKargoStruct(t, map[string]any{
+					"version": "v1.0.0",
+					"oidcConfig": map[string]any{
+						"enabled": true,
+						"adminAccount": map[string]any{
+							"claims": map[string]any{"groups": map[string]any{"values": nil}},
+						},
+					},
+				})}, nil)
+			}
+
+			_, err := e.Observe(context.Background(), ki)
+			require.NoError(t, err)
+			got, err := json.Marshal(ki.Status.AtProvider.Kargo.OidcConfig.AdminAccount)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"claims":{"groups":{"values":[]}}}`, string(got))
 		})
 	}
 }

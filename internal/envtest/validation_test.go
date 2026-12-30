@@ -33,7 +33,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/akuityio/provider-crossplane-akuity/apis/core/v1alpha1"
@@ -278,7 +277,7 @@ func TestInstance_BucketRateLimitSizeFloor(t *testing.T) {
 	badArgoCD := minimalArgoCD()
 	badArgoCD.Spec.InstanceSpec.AppReconciliationsRateLimiting = &crossplanetypes.AppReconciliationsRateLimiting{
 		BucketRateLimiting: &crossplanetypes.BucketRateLimiting{
-			Enabled:    ptr.To(true),
+			Enabled:    new(true),
 			BucketSize: 250,
 		},
 	}
@@ -298,7 +297,7 @@ func TestInstance_BucketRateLimitSizeFloor(t *testing.T) {
 	goodArgoCD := minimalArgoCD()
 	goodArgoCD.Spec.InstanceSpec.AppReconciliationsRateLimiting = &crossplanetypes.AppReconciliationsRateLimiting{
 		BucketRateLimiting: &crossplanetypes.BucketRateLimiting{
-			Enabled:    ptr.To(true),
+			Enabled:    new(true),
 			BucketSize: 500,
 		},
 	}
@@ -465,7 +464,7 @@ func TestKargoAgent_AkuityManagedImmutable(t *testing.T) {
 				KargoInstanceID: "ki-abc",
 				Name:            "agent-a",
 				KargoAgentSpec: crossplanetypes.KargoAgentSpec{
-					Data: crossplanetypes.KargoAgentData{AkuityManaged: ptr.To(false)},
+					Data: crossplanetypes.KargoAgentData{AkuityManaged: new(false)},
 				},
 			},
 		},
@@ -475,14 +474,14 @@ func TestKargoAgent_AkuityManagedImmutable(t *testing.T) {
 
 	got := &v1alpha1.KargoAgent{}
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(immut), got))
-	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = ptr.To(true)
+	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = new(true)
 	err := kube.Update(ctx, got)
 	require.Error(t, err, "apiserver must reject akuityManaged change after create")
 	assert.Contains(t, err.Error(), "akuityManaged is immutable after create")
 
 	// No-op update with the same value must be accepted.
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(immut), got))
-	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = ptr.To(false)
+	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = new(false)
 	require.NoError(t, kube.Update(ctx, got), "no-op update with matching akuityManaged must be accepted")
 
 	// Create with the field unset; first-time stamp on update must be allowed.
@@ -499,13 +498,13 @@ func TestKargoAgent_AkuityManagedImmutable(t *testing.T) {
 	t.Cleanup(func() { _ = kube.Delete(ctx, lateInit) })
 
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(lateInit), got))
-	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = ptr.To(true)
+	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = new(true)
 	require.NoError(t, kube.Update(ctx, got),
 		"first-time stamp of akuityManaged when oldSelf had no value must be allowed")
 
 	// Once stamped, a flip is still rejected.
 	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(lateInit), got))
-	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = ptr.To(false)
+	got.Spec.ForProvider.KargoAgentSpec.Data.AkuityManaged = new(false)
 	err = kube.Update(ctx, got)
 	require.Error(t, err, "apiserver must reject akuityManaged flip after lateInit stamp")
 	assert.Contains(t, err.Error(), "akuityManaged is immutable after create")

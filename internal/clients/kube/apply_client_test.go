@@ -2,6 +2,7 @@ package kube_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -37,6 +38,68 @@ func TestApplyClient_ApplyManifestsInvalidKindErr(t *testing.T) {
 
 	err = applyClient.ApplyManifests(ctx, "apiVersion: v1\nkind: InvalidKind\nmetadata:\n  name: test-pod", false)
 	require.Error(t, err)
+}
+
+func TestApplyClient_ApplyManifestsSplitsOnlyOnDocumentSeparators(t *testing.T) {
+	manifests := `---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-cert
+  namespace: akuity
+data:
+  agent-cert.pem: |
+    -----BEGIN CERTIFICATE-----
+    MIIBszCCAVmgAwIBAgIU
+    -----END CERTIFICATE-----
+---
+
+---
+` + configMapManifest() + "---\n"
+	dynamicClient := dynamic.NewSimpleDynamicClient(scheme.Scheme)
+	var applied []corev1.ConfigMap
+	dynamicClient.PrependReactor("patch", "configmaps", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		var cm corev1.ConfigMap
+		require.NoError(t, json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &cm))
+		applied = append(applied, cm)
+		return true, nil, nil
+	})
+	applyClient, err := kube.NewApplyClient(dynamicClient, fakeClientsetWithConfigMaps(), logging.NewNopLogger())
+	require.NoError(t, err)
+
+	require.NoError(t, applyClient.ApplyManifests(ctx, manifests, false))
+	require.Len(t, applied, 2)
+	require.Equal(t, "agent-cert", applied[0].Name)
+	require.Equal(t, "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----\n", applied[0].Data["agent-cert.pem"])
+	require.Equal(t, "agent", applied[1].Name)
+}
+
+func TestApplyClient_ApplyManifestsSkipsEmptyDocuments(t *testing.T) {
+	second := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: agent-extra\n  namespace: akuity\n"
+	for name, tc := range map[string]struct {
+		manifests string
+		want      []string
+	}{
+		"separator only":              {manifests: "---"},
+		"separator line only":         {manifests: "---\n"},
+		"repeated separators":         {manifests: "---\n---\n" + configMapManifest() + "---\n---\n---\n" + second + "---\n---\n", want: []string{"agent", "agent-extra"}},
+		"comment-only document":       {manifests: configMapManifest() + "---\n# note\n---\n" + second, want: []string{"agent", "agent-extra"}},
+		"separator with comment only": {manifests: "--- # note\n" + configMapManifest(), want: []string{"agent"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dynamicClient := dynamic.NewSimpleDynamicClient(scheme.Scheme)
+			var applied []string
+			dynamicClient.PrependReactor("patch", "configmaps", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				applied = append(applied, action.(clientgotesting.PatchAction).GetName())
+				return true, nil, nil
+			})
+			applyClient, err := kube.NewApplyClient(dynamicClient, fakeClientsetWithConfigMaps(), logging.NewNopLogger())
+			require.NoError(t, err)
+
+			require.NoError(t, applyClient.ApplyManifests(ctx, tc.manifests, false))
+			require.Equal(t, tc.want, applied)
+		})
+	}
 }
 
 func TestApplyClient_DeleteWaitsUntilObjectGone(t *testing.T) {

@@ -261,6 +261,48 @@ func TestArgocdResourcesUpToDate_Subset(t *testing.T) {
 	})
 }
 
+func TestArgocdResourcesUpToDate_UnindexableExportErrors(t *testing.T) {
+	desired := []runtime.RawExtension{
+		mustRawMap(t, map[string]any{
+			"apiVersion": argocdAPIVersion, "kind": argocdKindApplication,
+			"metadata": map[string]any{"name": "guestbook"},
+		}),
+	}
+	guestbook := map[string]any{
+		"apiVersion": argocdAPIVersion, "kind": argocdKindApplication,
+		"metadata": map[string]any{"name": "guestbook"},
+	}
+
+	for name, tc := range map[string]struct {
+		exp     *argocdv1.ExportInstanceResponse
+		wantErr string
+	}{
+		"child without metadata.name": {
+			exp: &argocdv1.ExportInstanceResponse{
+				AppProjects: []*structpb.Struct{
+					mustStruct(t, map[string]any{
+						"apiVersion": argocdAPIVersion, "kind": argocdKindAppProject,
+						"metadata": map[string]any{},
+					}),
+				},
+			},
+			wantErr: "missing metadata.name",
+		},
+		"duplicate child": {
+			exp: &argocdv1.ExportInstanceResponse{
+				Applications: []*structpb.Struct{mustStruct(t, guestbook), mustStruct(t, guestbook)},
+			},
+			wantErr: "duplicate child identity",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ok, _, err := argocdResourcesUpToDate(desired, tc.exp)
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.False(t, ok)
+		})
+	}
+}
+
 // TestArgocdResourcesUpToDate_AdditiveUnset captures the additive
 // rule: removing an entry from spec.forProvider.resources does NOT
 // trigger drift on the controller side. Operators must delete via the

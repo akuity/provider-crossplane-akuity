@@ -33,12 +33,13 @@ type ProviderConfigSpec struct {
 	// OrganizationID is the Akuity organization ID for these credentials.
 	OrganizationID string `json:"organizationId"`
 
-	// ServerURL is the Akuity platform API URL. Defaults to
-	// https://akuity.cloud.
+	// ServerURL is the Akuity API URL. Defaults to https://akuity.cloud.
+	// HTTP sends API credentials without encryption and triggers a warning event.
 	ServerURL string `json:"serverUrl,omitempty"`
 
-	// SkipTLSVerify skips TLS certificate verification when connecting
-	// to the Akuity platform API. Defaults to false.
+	// SkipTLSVerify disables certificate verification for the Akuity API.
+	// Defaults to false. Enabling it triggers a warning event.
+	// Use only for local or test environments.
 	SkipTLSVerify bool `json:"skipTlsVerify,omitempty"`
 }
 

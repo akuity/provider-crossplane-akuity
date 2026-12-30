@@ -56,16 +56,18 @@ func Setup(mgr ctrl.Manager, o controller.Options) error {
 		UsageList: apisv1alpha1.ProviderConfigUsageListGroupVersionKind,
 	}
 
+	recorder := event.NewRecorder(mgr, name)
 	r := providerconfig.NewReconciler(mgr, of,
 		providerconfig.WithLogger(o.Logger.WithValues("controller", name)),
-		providerconfig.WithRecorder(event.NewRecorder(mgr, name)))
+		providerconfig.WithRecorder(recorder))
+	w := &connectionWarner{inner: r, client: mgr.GetClient(), record: recorder}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(name).
 		WithOptions(o.ForControllerRuntime()).
 		For(&apisv1alpha1.ProviderConfig{}).
 		Watches(&apisv1alpha1.ProviderConfigUsage{}, &resource.EnqueueRequestForProviderConfig{}).
-		Complete(ratelimiter.NewReconciler(name, r, o.GlobalRateLimiter))
+		Complete(ratelimiter.NewReconciler(name, w, o.GlobalRateLimiter))
 }
 
 func GetAkuityClientFromProviderConfig(ctx context.Context, kubeClient client.Client, providerConfigName string) (akuity.Client, error) {

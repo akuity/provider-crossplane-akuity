@@ -126,7 +126,8 @@ func TestResolveKargoSecret_RejectsUnknownKey(t *testing.T) {
 	}
 	_, err := resolveKargoSecrets(context.Background(), kube, mg)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unsupported kargoSecret key")
+	assert.Contains(t, err.Error(), "kargoSecret has an unsupported key")
+	assert.NotContains(t, err.Error(), "webhook.github.secret")
 	assert.True(t, reason.IsTerminal(err), "unknown kargoSecret key must classify terminally")
 }
 

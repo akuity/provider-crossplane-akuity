@@ -37,6 +37,10 @@ spec:
 
 `kubeconfigSecretRef` and `enableInClusterKubeconfig` are mutually exclusive. When either is set, generated agent manifests are applied during create. Updates to the `KargoAgent` managed resource do not reapply generated manifests to the target cluster.
 
+The kubeconfig must carry its credentials inline, for example `token`, `client-certificate-data`, `client-key-data` and `certificate-authority-data`. If the cluster or user that the current context selects sets `tokenFile`, `exec`, `auth-provider`, `client-certificate`, `client-key` or `certificate-authority`, the kubeconfig is rejected, because those fields reference local files or use credential plugins in the provider pod. Other contexts in the same kubeconfig are not checked.
+
+A rejected kubeconfig makes create fail until the Secret is corrected, and delete as well when `removeAgentResourcesOnDestroy` is set; see [Lifecycle and reconciliation](../guides/lifecycle-and-reconciliation.md). Copying a rotating token inline creates a snapshot; keeping it current requires updating the Secret. To keep using credential files mounted into the provider pod, run the provider with `--allow-local-kubeconfig-credentials`.
+
 `kargoAgentSpec.data.akuityManaged` is immutable after create because the Akuity API ignores updates to that field.
 
 ## Akuity-Managed And Self-Hosted Agents

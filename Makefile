@@ -88,8 +88,16 @@ test-envtest:
 	@$(INFO) installing setup-envtest + k8s $(ENVTEST_K8S_VERSION) binaries
 	@go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
 	@KUBEBUILDER_ASSETS="$$($$(go env GOPATH)/bin/setup-envtest use -p path $(ENVTEST_K8S_VERSION))" \
-		go test -tags=envtest -v -count=1 ./internal/... || $(FAIL)
+		go test -tags=envtest -v -count=1 ./... || $(FAIL)
 	@$(OK) envtest suite passed
+
+# Run the acceptance tests against the Akuity Platform that the AKUITY_* variables name.
+test-acc:
+	@go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
+	@KUBEBUILDER_ASSETS="$$($$(go env GOPATH)/bin/setup-envtest use -p path $(ENVTEST_K8S_VERSION))" \
+		AKUITY_PROVIDER_ENABLE_VALIDATION_METRICS=true \
+		go test -tags=acc -v -count=1 -timeout 40m ./internal/acceptance/... || $(FAIL)
+	@$(OK) acceptance suite passed
 
 # NOTE(hasheddan): the build make files currently override XDG_CACHE_HOME in
 # order to force the Helm 3 to use the .work/helm directory. This causes Go on

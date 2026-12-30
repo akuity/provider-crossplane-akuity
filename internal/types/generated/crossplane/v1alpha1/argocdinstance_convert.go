@@ -29,6 +29,7 @@ func AIConfigSpecToAPI(in *AIConfig) *akuitytypes.AIConfig {
 			out.RunbookRepos = append(out.RunbookRepos, RunbookRepoSpecToAPI(item))
 		}
 	}
+	out.InheritArgocdSubscriptionTriggers = in.InheritArgocdSubscriptionTriggers
 	return out
 }
 
@@ -53,6 +54,7 @@ func AIConfigAPIToSpec(in *akuitytypes.AIConfig) *AIConfig {
 			out.RunbookRepos = append(out.RunbookRepos, RunbookRepoAPIToSpec(item))
 		}
 	}
+	out.InheritArgocdSubscriptionTriggers = in.InheritArgocdSubscriptionTriggers
 	return out
 }
 

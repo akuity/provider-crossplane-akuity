@@ -42,6 +42,9 @@ type TargetKubeConfig struct {
 	EnableInCluster bool
 	SecretName      string
 	SecretNamespace string
+	// AllowLocalCredentials accepts a kubeconfig that references local files or
+	// uses credential plugins in the provider pod.
+	AllowLocalCredentials bool
 }
 
 // HasKubeConfig reports whether either kubeconfig source is configured.
@@ -109,6 +112,15 @@ func RestConfig(ctx context.Context, c client.Client, t TargetKubeConfig) (*rest
 	data, ok := secret.Data["kubeconfig"]
 	if !ok {
 		return nil, fmt.Errorf("secret %s/%s has no \"kubeconfig\" key", t.SecretNamespace, t.SecretName)
+	}
+	if !t.AllowLocalCredentials {
+		kubeconfig, err := clientcmd.Load(data)
+		if err != nil {
+			return nil, fmt.Errorf("could not parse kubeconfig from secret %s/%s: %w", t.SecretNamespace, t.SecretName, err)
+		}
+		if err := validateKubeconfig(kubeconfig); err != nil {
+			return nil, fmt.Errorf("secret %s/%s: %w", t.SecretNamespace, t.SecretName, err)
+		}
 	}
 	cfg, err := clientcmd.RESTConfigFromKubeConfig(data)
 	if err != nil {

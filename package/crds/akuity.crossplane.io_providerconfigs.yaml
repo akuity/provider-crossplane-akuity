@@ -72,13 +72,14 @@ spec:
                 type: string
               serverUrl:
                 description: |-
-                  ServerURL is the Akuity platform API URL. Defaults to
-                  https://akuity.cloud.
+                  ServerURL is the Akuity API URL. Defaults to https://akuity.cloud.
+                  HTTP sends API credentials without encryption and triggers a warning event.
                 type: string
               skipTlsVerify:
                 description: |-
-                  SkipTLSVerify skips TLS certificate verification when connecting
-                  to the Akuity platform API. Defaults to false.
+                  SkipTLSVerify disables certificate verification for the Akuity API.
+                  Defaults to false. Enabling it triggers a warning event.
+                  Use only for local or test environments.
                 type: boolean
             required:
             - credentialsSecretRef

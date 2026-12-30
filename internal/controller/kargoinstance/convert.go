@@ -61,7 +61,33 @@ func apiToSpec(ki *kargov1.KargoInstance) (v1alpha1.KargoInstanceParameters, err
 			params.Kargo.OidcConfig = converted
 		}
 	}
+	fillRequiredFields(&params.Kargo)
 	return params, nil
+}
+
+// fillRequiredFields sets fields the CRD requires that the Akuity API can
+// leave out: protojson omits a false mcpServer.enabled and an empty claim
+// value list, and Export returns an empty claim value list as null.
+func fillRequiredFields(k *crossplanetypes.KargoSpec) {
+	if mcp := k.KargoInstanceSpec.McpServer; mcp != nil && mcp.Enabled == nil {
+		mcp.Enabled = new(false)
+	}
+	if k.OidcConfig == nil {
+		return
+	}
+	for _, account := range []*crossplanetypes.KargoPredefinedAccountData{
+		&k.OidcConfig.AdminAccount,
+		&k.OidcConfig.ViewerAccount,
+		&k.OidcConfig.UserAccount,
+		&k.OidcConfig.ProjectCreatorAccount,
+	} {
+		for key, claim := range account.Claims {
+			if claim.Values == nil {
+				claim.Values = []string{}
+				account.Claims[key] = claim
+			}
+		}
+	}
 }
 
 // exportToSpec rebuilds the primary Kargo spec from ExportKargoInstance's
@@ -87,5 +113,6 @@ func exportToSpec(ki *kargov1.KargoInstance, exp *kargov1.ExportKargoInstanceRes
 	if s := crossplanetypes.KargoSpecAPIToSpec(&wire.Spec); s != nil {
 		params.Kargo = *s
 	}
+	fillRequiredFields(&params.Kargo)
 	return params, true, nil
 }

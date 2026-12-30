@@ -18,6 +18,7 @@ package cluster
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -314,6 +315,33 @@ func TestCreate_WithKubeConfig_ApplyClusterManifestsErr(t *testing.T) {
 	resp, err := e.Create(ctx, &managedCluster)
 	require.Error(t, err)
 	assert.Equal(t, managed.ExternalCreation{}, resp)
+}
+
+func TestCreate_WithKubeConfig_LocalCredentialsAreTerminal(t *testing.T) {
+	secret := kubeconfigSecret.DeepCopy()
+	secret.Data["kubeconfig"] = []byte(strings.Replace(kubeconfig, "client-key-data: fake", "tokenFile: /example/token", 1))
+	e, mc := newExt(t, fake.NewClientBuilder().WithRuntimeObjects(secret))
+
+	managedCluster := fixtures.CrossplaneManagedCluster
+	managedCluster.ObjectMeta = metav1.ObjectMeta{
+		Annotations: map[string]string{
+			"crossplane.io/external-name": fixtures.ClusterName,
+		},
+	}
+	managedCluster.Spec.ForProvider.EnableInClusterKubeConfig = false
+	managedCluster.Spec.ForProvider.KubeConfigSecretRef = xpv2.SecretReference{Name: "kubeconfig", Namespace: "default"}
+
+	expectClusterAbsent(mc)
+	mc.EXPECT().ApplyInstance(ctx, gomock.Any()).Return(nil).Times(1)
+	mc.EXPECT().GetClusterManifests(ctx, managedCluster.Spec.ForProvider.InstanceID, managedCluster.Spec.ForProvider.Name).
+		Return("", nil).Times(2)
+	mc.EXPECT().DeleteCluster(ctx, managedCluster.Spec.ForProvider.InstanceID, managedCluster.Spec.ForProvider.Name).
+		Return(nil).Times(1)
+
+	_, err := e.Create(ctx, &managedCluster)
+	require.ErrorContains(t, err, "kubeconfig must carry credentials inline, but sets tokenFile")
+	assert.NotContains(t, err.Error(), "/example/token")
+	assert.True(t, reason.IsTerminal(err))
 }
 
 func TestCreate_GetClusterKubeClientRestConfig(t *testing.T) {

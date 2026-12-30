@@ -38,7 +38,7 @@ kubectl get providers.pkg.crossplane.io
 kubectl describe providerrevisions.pkg.crossplane.io
 ```
 
-The `Provider` object installs the CRDs and starts the controller runtime. The example also includes a `DeploymentRuntimeConfig` that enables `--debug`; remove it or remove the `runtimeConfigRef` for production defaults.
+The `Provider` object installs the CRDs and starts the controller runtime. The example also includes a `DeploymentRuntimeConfig` that sets the pod `fsGroup`.
 
 ### Runtime Flags
 
@@ -46,12 +46,13 @@ The controller accepts the flags below through the `DeploymentRuntimeConfig` `ar
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--debug` | off | Verbose provider and controller-runtime logging. |
+| `--debug` | off | Verbose provider and controller-runtime logging. The output includes the differences between the desired and observed spec of each resource, so keep it off in production. |
 | `--poll` | `1m` | How often each managed resource is checked for drift. |
 | `--sync` | `1h` | How often every watched resource is re-listed from the API server. |
 | `--max-reconcile-rate` | `10` | Global reconciles per second, also used as per-controller concurrency. |
 | `--poll-state-metric` | `5s` | How often managed resource state metrics are recorded. |
 | `--enable-secret-cache` | `true` | Serve Secrets from the informer cache. Set to `false` on clusters with many Secrets to trade extra API calls for lower memory use. |
+| `--allow-local-kubeconfig-credentials` | `false` | Accept kubeconfig Secrets that reference local files or use credential plugins in the provider pod. By default a kubeconfig must carry its credentials inline; see [Cluster](../resources/cluster.md) and [KargoAgent](../resources/kargoagent.md). The setting covers the whole provider: turning it on lifts the requirement for every `Cluster` and `KargoAgent`, not only the ones that need it. |
 | `--leader-election` | `false` | Use Lease-based leader election when running more than one replica. |
 
 The provider exposes Crossplane's managed resource metrics (`crossplane_managed_resource_*`) on the metrics port Crossplane configures for the package runtime. Only CRDs of the provider's own API groups are watched for the SafeStart gate, and the OpenAPI schema is stripped from cached CRDs to keep memory low on clusters with many CRDs.
@@ -83,6 +84,8 @@ Edit [examples/provider/config.yaml](../../examples/provider/config.yaml):
 - Keep `spec.credentialsSecretRef` pointed at the credentials Secret.
 - Set `spec.serverUrl` only for non-default Akuity API endpoints. The default is `https://akuity.cloud` (US region); for the EU region, set `https://eu.akuity.cloud`.
 - Use `spec.skipTlsVerify` only for local or test environments.
+
+Use HTTPS with certificate verification enabled to protect API credentials. Using an HTTP URL or setting `skipTlsVerify: true` records an `InsecureConnection` warning event on the ProviderConfig. Both settings remain supported. View the warning with `kubectl describe providerconfig <name>`.
 
 Apply the ProviderConfig:
 
